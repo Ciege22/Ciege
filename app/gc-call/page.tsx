@@ -15,6 +15,7 @@ import { ThresholdSettings, DEFAULT_THRESHOLDS, loadThresholdSettings, EmailSett
 import ScopGcTab from './ScopGcTab'
 import { CallNoteCell, CallNoteHistoryCell } from './CallNoteCell'
 import { computeSpoStatus } from '../lib/spoStatus'
+import { openMailtoSafely } from '../lib/openMailto'
 import { PendingUpdate, SOURCE_LABELS, SOURCE_BADGE_CLASSES, loadPendingUpdates, persistPendingUpdates, upsertPendingUpdate } from '../lib/pendingUpdates'
 import { parseDecomRows, decomRowsForGc, buildDecomEmailMailto, fmtDecomDate, parseTrackerHopsForDecom, findMissingDecom, uniqueDecomGcNames, DecomRow } from '../lib/decom'
 import {
@@ -1948,7 +1949,7 @@ export default function GCCallPage() {
     const baseTo = lookupContactEmail(emailSettings.gcContactEmails, selectedGC)
     const { to, cc } = applyEmailRouting(emailSettings.routing, 'gcPipelineEmail', [baseTo], emailSettings.ccList)
 
-    window.open(`mailto:${to}?cc=${encodeURIComponent(cc)}&subject=${encodeURIComponent(subj)}&body=${encodeURIComponent(body)}`)
+    openMailtoSafely(to, cc, subj, body)
   }
 
   const downloadGCExcel = () => {

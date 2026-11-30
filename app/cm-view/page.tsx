@@ -11,6 +11,7 @@ import MicrosoftLogin from '../components/MicrosoftLogin'
 import SharePointSourceLine from '../components/SharePointSourceLine'
 import BackToDashboard from '../components/BackToDashboard'
 import { ThresholdSettings, DEFAULT_THRESHOLDS, loadThresholdSettings, EmailSettings, DEFAULT_EMAIL, loadEmailSettings, ProgramSettings, DEFAULT_PROGRAM, loadProgramSettings, crewCountForGc, lookupContactEmail, applyEmailRouting } from '../lib/settings'
+import { openMailtoSafely } from '../lib/openMailto'
 import { PendingUpdate, SOURCE_LABELS, SOURCE_BADGE_CLASSES, loadPendingUpdates, persistPendingUpdates, upsertPendingUpdate } from '../lib/pendingUpdates'
 import { computeSpoStatus } from '../lib/spoStatus'
 
@@ -1374,7 +1375,7 @@ export default function CMViewPage() {
     })
 
     const { to, cc } = applyEmailRouting(emailSettings.routing, 'cmPipelineEmail', [], emailSettings.ccList)
-    window.open(`mailto:${to}?cc=${encodeURIComponent(cc)}&subject=${encodeURIComponent(subj)}&body=${encodeURIComponent(body)}`)
+    openMailtoSafely(to, cc, subj, body)
   }
 
   // CM Daily Email — one button per CM, computed at render time (not inside
