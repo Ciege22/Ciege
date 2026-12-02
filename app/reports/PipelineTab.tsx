@@ -9,6 +9,8 @@ import {
   computeCxPipeline, loadCxPlan, saveCxPlan, monthLabel,
   CxSeries, CxPlan, EMPTY_PLAN,
 } from '../lib/cxPipeline'
+import { renderPipelineImage } from '../lib/cxPipelineImage'
+import { EmailSettings, DEFAULT_EMAIL, loadEmailSettings, applyEmailRouting } from '../lib/settings'
 
 // Same colors as the deck's charts so the page reads like the slides.
 const COLORS = { plan: '#A6A6A6', forecast: '#124191', actual: '#70AD47' }
@@ -55,7 +57,8 @@ function CxChart({ title, series, plan }: { title: string; series: CxSeries; pla
   return (
     <div className="rounded-xl bg-white p-4 shadow-lg">
       <h3 className="text-center text-sm font-bold" style={{ color: COLORS.forecast }}>{title}</h3>
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto" role="img" aria-label={title}>
+      <svg data-cx-chart={title} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto" role="img" aria-label={title}>
+        <rect width={W} height={H} fill="#FFFFFF" />
         {ticks.map(t => (
           <g key={t}>
             <line x1={m.left} x2={W - m.right} y1={y(t)} y2={y(t)} stroke="#E5E7EB" />
@@ -122,6 +125,10 @@ export default function PipelineTab() {
   const [plan, setPlan] = useState<CxPlan>(EMPTY_PLAN)
   const [planLoaded, setPlanLoaded] = useState(false)
   const [saveState, setSaveState] = useState<SaveState>('idle')
+  const [emailSettings, setEmailSettings] = useState<EmailSettings>(DEFAULT_EMAIL)
+  const [shareStatus, setShareStatus] = useState<string>('')
+  const [sharing, setSharing] = useState(false)
+  const chartsRef = useRef<HTMLDivElement>(null)
   const lastSaved = useRef<string>('')
   const planRef = useRef<CxPlan>(EMPTY_PLAN)
   useEffect(() => { planRef.current = plan }, [plan])
@@ -138,6 +145,8 @@ export default function PipelineTab() {
     void load()
     return () => { cancelled = true }
   }, [])
+
+  useEffect(() => { loadEmailSettings().then(setEmailSettings) }, [])
 
   const setPlanValue = (key: PlanKey, label: string, raw: string) => {
     setPlan(prev => {
@@ -175,8 +184,11 @@ export default function PipelineTab() {
   const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1)
   const prevKey = monthLabel(prev.getMonth() + 1, prev.getFullYear())
   const monthName = (d: Date) => d.toLocaleString('en-US', { month: 'short' }) + '.'
+  const sum = (arr: number[]) => arr.reduce((a, b) => a + b, 0)
 
-  const callout = (kind: PlanKey) => {
+  // Everything the callout, the totals tiles, the picture and the email text
+  // say comes from this one place, so they can never disagree.
+  const info = (kind: PlanKey) => {
     if (!data) return null
     const s = kind === 'starts' ? data.starts : data.completes
     const verb = kind === 'starts' ? 'started' : 'completed'
@@ -185,21 +197,132 @@ export default function PipelineTab() {
       return i >= 0 ? arr[i] : 0
     }
     const done = kind === 'starts' ? data.startedHops : data.completedHops
+    const totals = {
+      plan: sum(s.labels.map(l => plan[kind][l] ?? 0)),
+      forecast: sum(s.forecast),
+      actual: sum(s.actual),
+    }
+    return {
+      headline: `Monthly construction ${kind === 'starts' ? 'start' : 'completion'} activity for qualified HOPs with NTP issued and materials received.`,
+      lines: [
+        `${monthName(prev)} – ${at(s.actual, prevKey)} HOPs ${verb}`,
+        `${monthName(now)} – ${plan[kind][thisKey] ?? 0} planned, ${at(s.forecast, thisKey)} qualified, ${at(s.actual, thisKey)} ${verb}`,
+      ],
+      totalLead: `Total Cx ${kind === 'starts' ? 'Started' : 'Complete'}:`,
+      totalBold: `${done} of ${data.totalHops} HOPs, ${data.totalHops - done} remaining`,
+      totals,
+      totalsLine: `All months — Plan ${totals.plan} · Forecast ${totals.forecast} · Actual ${totals.actual}`,
+    }
+  }
+
+  const totalsTiles = (kind: PlanKey) => {
+    const t = info(kind)?.totals
+    if (!t) return null
+    return (
+      <div className="grid grid-cols-3 gap-3">
+        {([['Plan total', t.plan, COLORS.plan], ['Forecast total', t.forecast, COLORS.forecast], ['Actual total', t.actual, COLORS.actual]] as const).map(([label, v, color]) => (
+          <div key={label} className="rounded-xl border border-gray-700 bg-gray-900 p-3 text-center">
+            <div className="text-2xl font-bold" style={{ color: color === COLORS.plan ? '#D1D5DB' : color === COLORS.forecast ? '#60A5FA' : color }}>{v}</div>
+            <div className="text-xs font-semibold text-gray-300 mt-0.5">{label}</div>
+            <div className="text-[11px] text-gray-500">all months on the chart</div>
+          </div>
+        ))}
+      </div>
+    )
+  }
+
+  const callout = (kind: PlanKey) => {
+    const c = info(kind)
+    if (!c) return null
     return (
       <div className="rounded-xl border-l-4 bg-white p-4 text-sm text-gray-800 shadow-lg" style={{ borderColor: '#00A0B0' }}>
-        <p className="font-bold mb-2" style={{ color: '#4472C4' }}>
-          Monthly construction {kind === 'starts' ? 'start' : 'completion'} activity for qualified HOPs with NTP issued and materials received.
-        </p>
+        <p className="font-bold mb-2" style={{ color: '#4472C4' }}>{c.headline}</p>
         <ul className="space-y-1 list-disc pl-5">
-          <li>{monthName(prev)} – {at(s.actual, prevKey)} HOPs {verb}</li>
-          <li>{monthName(now)} – {plan[kind][thisKey] ?? 0} planned, {at(s.forecast, thisKey)} qualified, {at(s.actual, thisKey)} {verb}</li>
-          <li>
-            Total Cx {kind === 'starts' ? 'Started' : 'Complete'}:{' '}
-            <b><i>{done} of {data.totalHops} HOPs, {data.totalHops - done} remaining</i></b>
-          </li>
+          {c.lines.map(l => <li key={l}>{l}</li>)}
+          <li>{c.totalLead} <b><i>{c.totalBold}</i></b></li>
         </ul>
       </div>
     )
+  }
+
+  const dateStr = now.toLocaleDateString('en-US')
+
+  const makePicture = async (): Promise<Blob | null> => {
+    const root = chartsRef.current
+    const starts = info('starts'); const comps = info('complete')
+    if (!root || !starts || !comps) return null
+    const svgs = Array.from(root.querySelectorAll('svg[data-cx-chart]')) as SVGSVGElement[]
+    const byTitle = (t: string) => svgs.find(x => x.getAttribute('data-cx-chart') === t)
+    const a = byTitle('Cx Starts'); const b = byTitle('Cx Completes')
+    if (!a || !b) return null
+    const sec = (title: string, svg: SVGSVGElement, c: NonNullable<typeof starts>) => ({
+      title, svg, headline: c.headline,
+      lines: [...c.lines, `${c.totalLead} ${c.totalBold}`],
+      totalsLine: c.totalsLine,
+    })
+    return renderPipelineImage(`Construction Pipeline — ${dateStr}`, [sec('Cx Starts', a, starts), sec('Cx Completes', b, comps)])
+  }
+
+  const downloadPicture = async () => {
+    setShareStatus('')
+    try {
+      const blob = await makePicture()
+      if (!blob) { setShareStatus('⚠ Charts are not ready yet.'); return }
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `Construction_Pipeline_${now.getMonth() + 1}-${now.getDate()}-${now.getFullYear()}.png`
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 5000)
+      setShareStatus('✓ Picture downloaded.')
+    } catch {
+      setShareStatus('⚠ Could not make the picture.')
+    }
+  }
+
+  // One click: put the charts on the clipboard as a picture AND open a draft in
+  // the person's mail app (To/CC from Settings → Email Routing → "Construction
+  // Pipeline Charts"). A link can't carry an attachment, so the draft starts
+  // with a line saying to press Ctrl+V. Counts only — nothing leaves the
+  // browser except into the person's own clipboard and mail app.
+  const emailCharts = () => {
+    const starts = info('starts'); const comps = info('complete')
+    if (!starts || !comps) return
+    setSharing(true); setShareStatus('')
+    const { to, cc } = applyEmailRouting(emailSettings.routing, 'pipelineChartsEmail', [], [])
+
+    const section = (name: string, c: NonNullable<typeof starts>) =>
+      `${name} — all months: Plan ${c.totals.plan} | Forecast ${c.totals.forecast} | Actual ${c.totals.actual}\n` +
+      [...c.lines, `${c.totalLead} ${c.totalBold}`].map(l => `  • ${l}`).join('\n')
+    const body =
+      '[Press Ctrl+V here to paste the charts, then delete this line]\n\n' +
+      `Construction Pipeline — ${dateStr}\n\n` +
+      `${section('Cx Starts', starts)}\n\n${section('Cx Completes', comps)}\n`
+    const subject = `Viaero MW Program — Construction Pipeline (Cx Starts & Completes) — ${dateStr}`
+    const url = `mailto:${to}?cc=${encodeURIComponent(cc)}&subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`
+
+    // Start the picture + clipboard copy first, then open the draft, all inside
+    // this click so the browser still treats it as a user action.
+    let copyPromise: Promise<void> | null = null
+    try {
+      const blobPromise = makePicture().then(b => { if (!b) throw new Error('not ready'); return b })
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        copyPromise = navigator.clipboard.write([new ClipboardItem({ 'image/png': blobPromise })])
+      }
+    } catch {
+      copyPromise = null
+    }
+    window.open(url)
+
+    if (!copyPromise) {
+      setSharing(false)
+      setShareStatus('⚠ Your browser would not copy the picture — use "Download picture" and attach it to the draft.')
+      return
+    }
+    copyPromise
+      .then(() => setShareStatus(`✓ Charts copied. In the draft, click the body and press Ctrl+V.${to ? '' : ' (No recipient set yet — add one in Settings → Email Routing.)'}`))
+      .catch(() => setShareStatus('⚠ Could not copy the picture — use "Download picture" and attach it to the draft.'))
+      .finally(() => setSharing(false))
   }
 
   return (
@@ -222,10 +345,26 @@ export default function PipelineTab() {
         </div>
       ) : (
         <>
-          <CxChart title="Cx Starts" series={data.starts} plan={plan.starts} />
-          {callout('starts')}
-          <CxChart title="Cx Completes" series={data.completes} plan={plan.complete} />
-          {callout('complete')}
+          <div className="flex items-center gap-3 flex-wrap">
+            <button type="button" onClick={emailCharts} disabled={sharing}
+              className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-60">
+              ✉️ Email charts to my manager
+            </button>
+            <button type="button" onClick={downloadPicture}
+              className="rounded-lg bg-gray-800 px-4 py-2 text-sm font-semibold text-gray-200 hover:bg-gray-700">
+              ⬇ Download picture
+            </button>
+            {shareStatus && <span className="text-xs text-gray-300">{shareStatus}</span>}
+          </div>
+
+          <div ref={chartsRef} className="space-y-6">
+            <CxChart title="Cx Starts" series={data.starts} plan={plan.starts} />
+            {totalsTiles('starts')}
+            {callout('starts')}
+            <CxChart title="Cx Completes" series={data.completes} plan={plan.complete} />
+            {totalsTiles('complete')}
+            {callout('complete')}
+          </div>
 
           <div className="flex items-center justify-between gap-3 flex-wrap">
             <h3 className="text-lg font-bold">Plan numbers</h3>

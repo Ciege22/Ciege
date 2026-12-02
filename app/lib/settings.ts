@@ -66,6 +66,9 @@ export const EMAIL_TYPES: EmailTypeConfig[] = [
   { id: 'ntpUrgentEmail', label: 'Dashboard — NTP Urgent (≤14 Days)', hasBaseTo: false },
   { id: 'vendorConflictEmail', label: 'Dashboard — Vendor Conflicts', hasBaseTo: false },
   { id: 'pendingCpoEmail', label: 'Dashboard — Pending CPO', hasBaseTo: false },
+  // To = who gets the charts (e.g. your manager). CC is empty unless set here,
+  // so the shared team CC list is NOT added to this one.
+  { id: 'pipelineChartsEmail', label: 'Reports — Construction Pipeline Charts (to manager)', hasBaseTo: false },
 ]
 
 export interface EmailRouting {
