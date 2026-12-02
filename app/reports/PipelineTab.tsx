@@ -1,0 +1,248 @@
+'use client'
+
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useIsAuthenticated } from '@azure/msal-react'
+import { useSharePointFile } from '../components/SharePointDataProvider'
+import MicrosoftLogin from '../components/MicrosoftLogin'
+import SharePointSourceLine from '../components/SharePointSourceLine'
+import {
+  computeCxPipeline, loadCxPlan, saveCxPlan, monthLabel,
+  CxSeries, CxPlan, EMPTY_PLAN,
+} from '../lib/cxPipeline'
+
+// Same colors as the deck's charts so the page reads like the slides.
+const COLORS = { plan: '#A6A6A6', forecast: '#124191', actual: '#70AD47' }
+
+const EMPTY_ROWS: unknown[][] = []
+
+type PlanKey = 'starts' | 'complete'
+type SaveState = 'idle' | 'saving' | 'saved' | 'error'
+
+function niceMax(v: number): number {
+  if (v <= 5) return 5
+  return Math.ceil(v / 5) * 5
+}
+
+function CxChart({ title, series, plan }: { title: string; series: CxSeries; plan: Record<string, number> }) {
+  const W = 1000, H = 340
+  const m = { top: 30, right: 16, bottom: 50, left: 38 }
+  const plotW = W - m.left - m.right
+  const plotH = H - m.top - m.bottom
+  const planVals = series.labels.map(l => plan[l] ?? 0)
+  const yMax = niceMax(Math.max(1, ...planVals, ...series.forecast, ...series.actual))
+  const ticks: number[] = []
+  const step = yMax <= 10 ? 1 : 5
+  for (let t = 0; t <= yMax; t += step) ticks.push(t)
+  const groupW = plotW / series.labels.length
+  const barW = Math.min(22, (groupW * 0.78) / 3)
+  const y = (v: number) => m.top + plotH - (v / yMax) * plotH
+
+  const bars = (vals: number[], idx: number, color: string, name: string) =>
+    vals.map((v, i) => {
+      if (!v || v <= 0) return null
+      const gx = m.left + i * groupW + (groupW - barW * 3) / 2
+      const x = gx + idx * barW
+      return (
+        <g key={`${name}-${i}`}>
+          <rect x={x} y={y(v)} width={barW} height={Math.max(0, m.top + plotH - y(v))} fill={color}>
+            <title>{`${series.labels[i]} · ${name}: ${v}`}</title>
+          </rect>
+          <text x={x + barW / 2} y={y(v) - 4} textAnchor="middle" fontSize="11" fill="#111827">{v}</text>
+        </g>
+      )
+    })
+
+  return (
+    <div className="rounded-xl bg-white p-4 shadow-lg">
+      <h3 className="text-center text-sm font-bold" style={{ color: COLORS.forecast }}>{title}</h3>
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto" role="img" aria-label={title}>
+        {ticks.map(t => (
+          <g key={t}>
+            <line x1={m.left} x2={W - m.right} y1={y(t)} y2={y(t)} stroke="#E5E7EB" />
+            <text x={m.left - 6} y={y(t) + 4} textAnchor="end" fontSize="12" fill="#6B7280">{t}</text>
+          </g>
+        ))}
+        {bars(planVals, 0, COLORS.plan, 'Plan')}
+        {bars(series.forecast, 1, COLORS.forecast, 'Forecast')}
+        {bars(series.actual, 2, COLORS.actual, 'Actual')}
+        {series.labels.map((l, i) => (
+          <text key={l} x={m.left + i * groupW + groupW / 2} y={H - m.bottom + 18} textAnchor="middle" fontSize="12" fill="#6B7280">
+            {l.includes('+') ? l : l.replace(/^(\w{3})\/(\d\d)$/, '$2-$1')}
+          </text>
+        ))}
+        <line x1={m.left} x2={W - m.right} y1={m.top + plotH} y2={m.top + plotH} stroke="#9CA3AF" />
+        {[['Plan', COLORS.plan], ['Forecast', COLORS.forecast], ['Actual', COLORS.actual]].map(([name, color], i) => (
+          <g key={name} transform={`translate(${W / 2 - 120 + i * 90}, ${H - 12})`}>
+            <rect width="10" height="10" y="-9" fill={color} />
+            <text x="15" fontSize="12" fill="#374151">{name}</text>
+          </g>
+        ))}
+      </svg>
+    </div>
+  )
+}
+
+function PlanEditor({
+  title, series, values, onChange, onCommit,
+}: {
+  title: string
+  series: CxSeries
+  values: Record<string, number>
+  onChange: (label: string, v: string) => void
+  onCommit: () => void
+}) {
+  return (
+    <div className="rounded-xl border border-gray-700 bg-gray-900 p-4">
+      <p className="text-sm font-semibold text-gray-200 mb-3">{title} — Plan (type a number, it saves when you click away)</p>
+      <div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-8 gap-2">
+        {series.labels.map(l => (
+          <label key={l} className="flex flex-col text-[11px] text-gray-400">
+            {l}
+            <input
+              type="number" min={0} inputMode="numeric"
+              value={values[l] ?? ''}
+              onChange={e => onChange(l, e.target.value)}
+              onBlur={onCommit}
+              onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur() }}
+              className="mt-1 rounded-md border border-gray-600 bg-gray-800 px-2 py-1 text-sm text-white focus:border-blue-500 focus:outline-none"
+            />
+          </label>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+export default function PipelineTab() {
+  const isAuthenticated = useIsAuthenticated()
+  const trackerFile = useSharePointFile('tracker')
+  const rows = trackerFile.rows ?? EMPTY_ROWS
+  const data = useMemo(() => (rows.length ? computeCxPipeline(rows) : null), [rows])
+
+  const [plan, setPlan] = useState<CxPlan>(EMPTY_PLAN)
+  const [planLoaded, setPlanLoaded] = useState(false)
+  const [saveState, setSaveState] = useState<SaveState>('idle')
+  const lastSaved = useRef<string>('')
+  const planRef = useRef<CxPlan>(EMPTY_PLAN)
+  useEffect(() => { planRef.current = plan }, [plan])
+
+  useEffect(() => {
+    let cancelled = false
+    const load = async () => {
+      const p = await loadCxPlan()
+      if (cancelled) return
+      lastSaved.current = JSON.stringify(p)
+      setPlan(p)
+      setPlanLoaded(true)
+    }
+    void load()
+    return () => { cancelled = true }
+  }, [])
+
+  const setPlanValue = (key: PlanKey, label: string, raw: string) => {
+    setPlan(prev => {
+      const next = { ...prev, [key]: { ...prev[key] } }
+      if (raw === '') delete next[key][label]
+      else {
+        const n = parseInt(raw, 10)
+        if (Number.isFinite(n) && n >= 0) next[key][label] = n
+      }
+      return next
+    })
+  }
+
+  const commitPlan = async () => {
+    const snapshot = JSON.stringify(planRef.current)
+    if (snapshot === lastSaved.current) return
+    setSaveState('saving')
+    const ok = await saveCxPlan(planRef.current)
+    if (ok) { lastSaved.current = snapshot; setSaveState('saved') } else setSaveState('error')
+  }
+
+  if (!isAuthenticated) {
+    return (
+      <div className="bg-gray-900 rounded-xl border border-gray-700 p-6 mb-8 text-center">
+        <p className="text-gray-400 mb-3">Sign in with your Nokia account to load the tracker from SharePoint.</p>
+        <div className="flex justify-center"><MicrosoftLogin /></div>
+      </div>
+    )
+  }
+
+  // Callout lines under each chart, same wording as the slide: last month's
+  // actuals, this month's plan / qualified / actual, and the running total.
+  const now = new Date()
+  const thisKey = monthLabel(now.getMonth() + 1, now.getFullYear())
+  const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1)
+  const prevKey = monthLabel(prev.getMonth() + 1, prev.getFullYear())
+  const monthName = (d: Date) => d.toLocaleString('en-US', { month: 'short' }) + '.'
+
+  const callout = (kind: PlanKey) => {
+    if (!data) return null
+    const s = kind === 'starts' ? data.starts : data.completes
+    const verb = kind === 'starts' ? 'started' : 'completed'
+    const at = (arr: number[], key: string) => {
+      const i = s.labels.indexOf(key)
+      return i >= 0 ? arr[i] : 0
+    }
+    const done = kind === 'starts' ? data.startedHops : data.completedHops
+    return (
+      <div className="rounded-xl border-l-4 bg-white p-4 text-sm text-gray-800 shadow-lg" style={{ borderColor: '#00A0B0' }}>
+        <p className="font-bold mb-2" style={{ color: '#4472C4' }}>
+          Monthly construction {kind === 'starts' ? 'start' : 'completion'} activity for qualified HOPs with NTP issued and materials received.
+        </p>
+        <ul className="space-y-1 list-disc pl-5">
+          <li>{monthName(prev)} – {at(s.actual, prevKey)} HOPs {verb}</li>
+          <li>{monthName(now)} – {plan[kind][thisKey] ?? 0} planned, {at(s.forecast, thisKey)} qualified, {at(s.actual, thisKey)} {verb}</li>
+          <li>
+            Total Cx {kind === 'starts' ? 'Started' : 'Complete'}:{' '}
+            <b><i>{done} of {data.totalHops} HOPs, {data.totalHops - done} remaining</i></b>
+          </li>
+        </ul>
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div>
+          <p className="text-sm font-semibold text-gray-400 mb-2">TRACKER (LIVE)</p>
+          <SharePointSourceLine fileKey="tracker" />
+        </div>
+        <div className="md:col-span-2 text-sm text-gray-400 self-end">
+          These charts rebuild from the tracker every time it loads or refreshes — update your forecasts in the tracker,
+          click Refresh from SharePoint, and the bars move. Forecast bars count only HOPs with both NTP and materials;
+          Actual bars count every HOP.
+        </div>
+      </div>
+
+      {!data ? (
+        <div className="rounded-xl border border-gray-700 bg-gray-900 p-6 text-center text-gray-400">
+          {trackerFile.loading ? 'Loading the tracker from SharePoint…' : 'No tracker data loaded yet — click Refresh from SharePoint.'}
+        </div>
+      ) : (
+        <>
+          <CxChart title="Cx Starts" series={data.starts} plan={plan.starts} />
+          {callout('starts')}
+          <CxChart title="Cx Completes" series={data.completes} plan={plan.complete} />
+          {callout('complete')}
+
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <h3 className="text-lg font-bold">Plan numbers</h3>
+            <span className="text-xs text-gray-400">
+              {!planLoaded ? 'Loading saved plan…'
+                : saveState === 'saving' ? 'Saving…'
+                : saveState === 'saved' ? '✓ Saved'
+                : saveState === 'error' ? '⚠ Could not save — try again'
+                : 'Saved plan loaded'}
+            </span>
+          </div>
+          <PlanEditor title="Cx Starts" series={data.starts} values={plan.starts}
+            onChange={(l, v) => setPlanValue('starts', l, v)} onCommit={commitPlan} />
+          <PlanEditor title="Cx Completes" series={data.completes} values={plan.complete}
+            onChange={(l, v) => setPlanValue('complete', l, v)} onCommit={commitPlan} />
+        </>
+      )}
+    </div>
+  )
+}

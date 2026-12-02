@@ -21,6 +21,7 @@ import {
 import { downloadDecomSlides } from '../lib/decomDeck'
 import { EmailSettings, DEFAULT_EMAIL, loadEmailSettings } from '../lib/settings'
 import ScopTab from './ScopTab'
+import PipelineTab from './PipelineTab'
 
 // Stable shared reference for "no SharePoint data yet" — avoids a fresh []
 // literal changing identity every render.
@@ -419,7 +420,7 @@ export default function ReportsPage() {
   const crRows = crFile.rows ?? EMPTY_ROWS
   const decomRawRows = decomFile.rows ?? EMPTY_ROWS
   const trackerRawRows = trackerFile.rows ?? EMPTY_ROWS
-  const [activeTab, setActiveTab] = useState<'spo-cr-decom' | 'decom-tracker' | 'scop'>('spo-cr-decom')
+  const [activeTab, setActiveTab] = useState<'spo-cr-decom' | 'decom-tracker' | 'scop' | 'pipeline'>('spo-cr-decom')
   const [generatingSlides, setGeneratingSlides] = useState(false)
   const [emailSettings, setEmailSettings] = useState<EmailSettings>(DEFAULT_EMAIL)
   const today = new Date().toLocaleDateString('en-US').replace(/\//g, '-')
@@ -506,6 +507,11 @@ export default function ReportsPage() {
             onClick={() => setActiveTab('scop')}
             className={`px-5 py-2 rounded-lg text-sm font-semibold transition-all ${activeTab === 'scop' ? 'bg-blue-600 text-white shadow-lg' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'}`}>
             📦 SCOP
+          </button>
+          <button
+            onClick={() => setActiveTab('pipeline')}
+            className={`px-5 py-2 rounded-lg text-sm font-semibold transition-all ${activeTab === 'pipeline' ? 'bg-blue-600 text-white shadow-lg' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'}`}>
+            📈 Construction Pipeline
           </button>
           <button
             onClick={() => router.push('/gr-tracker')}
@@ -722,6 +728,8 @@ export default function ReportsPage() {
         )}
 
         {activeTab === 'scop' && <ScopTab />}
+
+        {activeTab === 'pipeline' && <PipelineTab />}
 
         {activeTab === 'spo-cr-decom' && (
           <>
