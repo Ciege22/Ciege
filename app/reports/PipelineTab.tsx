@@ -16,11 +16,12 @@ import { EmailSettings, DEFAULT_EMAIL, loadEmailSettings, applyEmailRouting } fr
 const COLORS = { plan: '#A6A6A6', forecast: '#124191', actual: '#70AD47' }
 // "All forecasted" is one orange bar, stacked in four shades by readiness.
 const ORANGE = {
-  qualified: '#C2410C',   // has NTP + material (the same HOPs as the blue bar)
-  noMaterial: '#F08C00',  // has NTP, waiting on material
-  noNtp: '#FFB84D',       // has material, waiting on NTP
-  neither: '#FFD9A0',     // waiting on both
+  qualified: '#E8590C',   // has NTP + material (the same HOPs as the blue bar) — vivid orange
+  noMaterial: '#FF9F1C',  // has NTP, waiting on material — bright orange
+  noNtp: '#FFC857',       // has material, waiting on NTP — sunny gold
+  neither: '#FFE9C7',     // waiting on both — soft cream (outlined so it never disappears)
 }
+const ORANGE_EDGE = '#F59E0B'
 
 const EMPTY_ROWS: unknown[][] = []
 
@@ -83,7 +84,8 @@ function CxChart({ title, series, plan }: { title: string; series: CxSeries; pla
           acc += v
           return (
             <g key={name}>
-              <rect x={x} y={top} width={barW} height={Math.max(0, h)} fill={color}>
+              <rect x={x} y={top} width={barW} height={Math.max(0, h)} fill={color}
+                stroke={color === ORANGE.neither ? ORANGE_EDGE : '#FFFFFF'} strokeWidth={color === ORANGE.neither ? 1 : 1.5}>
                 <title>{`${series.labels[i]} · ${name}: ${v} (all forecasted: ${total})`}</title>
               </rect>
               {h >= 12 && (
@@ -131,7 +133,7 @@ function CxChart({ title, series, plan }: { title: string; series: CxSeries; pla
         <text x={W / 2 - 250} y={H - 12} fontSize="11" fill="#6B7280">All forecasted =</text>
         {stackKey.map(([name, color], i) => (
           <g key={name} transform={`translate(${W / 2 - 160 + i * 118}, ${H - 12})`}>
-            <rect width="9" height="9" y="-8" fill={color} />
+            <rect width="9" height="9" y="-8" fill={color} stroke={color === ORANGE.neither ? ORANGE_EDGE : 'none'} />
             <text x="13" fontSize="11" fill="#6B7280">{name}</text>
           </g>
         ))}
@@ -283,7 +285,7 @@ export default function PipelineTab() {
     if (!t) return null
     const tiles: [string, number, string][] = [
       ['Plan total', t.plan, '#D1D5DB'],
-      ['All forecasted total', t.allForecast, '#FDBA74'],
+      ['All forecasted total', t.allForecast, '#FB923C'],
       ['Qualified forecasted total', t.forecast, '#60A5FA'],
       ['Actual total', t.actual, COLORS.actual],
     ]
