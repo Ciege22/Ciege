@@ -234,12 +234,10 @@ export default function PipelineTab() {
     )
   }
 
-  // Callout lines under each chart, same wording as the slide: last month's
-  // actuals, this month's plan / qualified / actual, and the running total.
+  // Callout lines under each chart: this month's plan / forecast / qualified /
+  // actual, what the unqualified ones are waiting on, and the running total.
   const now = new Date()
   const thisKey = monthLabel(now.getMonth() + 1, now.getFullYear())
-  const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1)
-  const prevKey = monthLabel(prev.getMonth() + 1, prev.getFullYear())
   const monthName = (d: Date) => d.toLocaleString('en-US', { month: 'short' }) + '.'
   const sum = (arr: number[]) => arr.reduce((a, b) => a + b, 0)
 
@@ -264,7 +262,6 @@ export default function PipelineTab() {
     const qualNow = at(s.forecast, thisKey)
     const waiting = { material: at(s.missingMaterial, thisKey), ntp: at(s.missingNtp, thisKey), both: at(s.missingBoth, thisKey) }
     const lines = [
-      `${monthName(prev)} – ${at(s.actual, prevKey)} HOPs ${verb}`,
       `${monthName(now)} – ${plan[kind][thisKey] ?? 0} planned, ${allNow} forecasted (${qualNow} qualified), ${at(s.actual, thisKey)} ${verb}`,
     ]
     if (allNow - qualNow > 0) {
