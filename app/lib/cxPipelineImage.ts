@@ -15,7 +15,7 @@ export interface ImageSection {
 const FONT = 'Calibri, Arial, Helvetica, sans-serif'
 const W = 1000
 const SCALE = 2
-const CHART_H = 340
+const CHART_H = 380
 const TITLE_H = 34
 
 function svgToImage(svg: SVGSVGElement): Promise<HTMLImageElement> {

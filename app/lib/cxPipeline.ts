@@ -8,9 +8,12 @@
 // slide built from the same tracker:
 //   • DON 444 rows only, one row per HOP (the FIRST row, like the deck's
 //     drop_duplicates(subset=['HOP'])).
-//   • Forecast bars count only QUALIFIED HOPs — NTP A and Material Received A
-//     both have a real date (year >= 2025) — bucketed by MS15 F (starts) or
-//     MS16 F (completes).
+//   • "Qualified forecasted" bars count only QUALIFIED HOPs — NTP A and
+//     Material Received A both have a real date (year >= 2025) — bucketed by
+//     MS15 F (starts) or MS16 F (completes). This is the deck's Forecast bar.
+//   • "All forecasted" counts every forecasted HOP regardless of readiness,
+//     split into qualified / missing material / missing NTP / missing both
+//     (web page only — the deck keeps the qualified-only bar).
 //   • Actual bars count every DON 444 HOP (qualified or not) by MS15 A / MS16 A.
 //   • Months run from the earliest qualified forecast through at least
 //     Mar/27, and everything up through Jan/26 is folded into one "Jan/26+"
@@ -27,8 +30,15 @@ const MONTH_ABBR = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep
 export interface CxSeries {
   labels: string[]
   months: [number, number][] // [month 1-12, year]; the Jan/26+ bucket is [1, 2026]
-  forecast: number[]
+  forecast: number[]        // QUALIFIED forecast: NTP + material both in hand
   actual: number[]
+  // Everything forecast for the month regardless of readiness, split by what
+  // is still missing. allForecast = forecast + missingMaterial + missingNtp +
+  // missingBoth, always.
+  allForecast: number[]
+  missingMaterial: number[] // has NTP, no material
+  missingNtp: number[]      // has material, no NTP
+  missingBoth: number[]     // neither
 }
 
 export interface CxPipeline {
@@ -146,31 +156,49 @@ export function computeCxPipeline(rows: unknown[][]): CxPipeline | null {
     hops.push(row)
   }
 
-  const qualified = (row: unknown[]) => {
+  const hasNtpOf = (row: unknown[]) => {
     const ntp = ntpCol >= 0 ? parseDate(row[ntpCol]) : null
+    return !!(ntp && ntp.getFullYear() >= 2025)
+  }
+  const hasMatOf = (row: unknown[]) => {
     const mat = matCol >= 0 ? parseDate(row[matCol]) : null
-    return !!(ntp && ntp.getFullYear() >= 2025 && mat && mat.getFullYear() >= 2025)
+    return !!(mat && mat.getFullYear() >= 2025)
   }
 
   const ms15f = hops.map(r => parseDate(r[ms15fCol]))
   const ms15a = hops.map(r => parseDate(r[ms15aCol]))
   const ms16f = hops.map(r => parseDate(r[ms16fCol]))
   const ms16a = hops.map(r => parseDate(r[ms16aCol]))
-  const isQual = hops.map(qualified)
-  const qualOnly = (dates: (Date | null)[]) => dates.map((d, i) => (isQual[i] ? d : null))
+  const hasNtp = hops.map(hasNtpOf)
+  const hasMat = hops.map(hasMatOf)
+  const isQual = hops.map((_, i) => hasNtp[i] && hasMat[i])
+  const pick = (dates: (Date | null)[], keep: (i: number) => boolean) => dates.map((d, i) => (keep(i) ? d : null))
 
   const build = (fcAll: (Date | null)[], act: (Date | null)[]): CxSeries => {
-    const fcQual = qualOnly(fcAll)
-    const real = fcQual.filter((d): d is Date => d !== null)
+    const fcQual = pick(fcAll, i => isQual[i])
+    // The month range now has to cover EVERY forecasted HOP (not just the
+    // qualified ones) so an unqualified HOP pushed out to a later month still
+    // gets a column. For the qualified series this only ever adds columns.
+    const real = fcAll.filter((d): d is Date => d !== null)
     const floor = new Date(2027, 2, 1)
     const min = real.length ? new Date(Math.min(...real.map(d => d.getTime()))) : new Date(2026, 2, 1)
     const maxReal = real.length ? new Date(Math.max(...real.map(d => d.getTime()))) : floor
     const max = maxReal > floor ? maxReal : floor
     const months = monthRange(min, max)
-    const fc = months.map(([m, y]) => countIn(fcQual, m, y))
-    const ac = months.map(([m, y]) => countIn(act, m, y))
-    const folded = consolidate(months, fc, ac)
-    return { labels: folded.labels, months: folded.months, forecast: folded.arrays[0], actual: folded.arrays[1] }
+    const count = (dates: (Date | null)[]) => months.map(([m, y]) => countIn(dates, m, y))
+    const fc = count(fcQual)
+    const ac = count(act)
+    const all = count(fcAll)
+    const missMat = count(pick(fcAll, i => hasNtp[i] && !hasMat[i]))
+    const missNtp = count(pick(fcAll, i => !hasNtp[i] && hasMat[i]))
+    const missBoth = count(pick(fcAll, i => !hasNtp[i] && !hasMat[i]))
+    const folded = consolidate(months, fc, ac, all, missMat, missNtp, missBoth)
+    const [f, a, al, mm, mn, mb] = folded.arrays
+    return {
+      labels: folded.labels, months: folded.months,
+      forecast: f, actual: a, allForecast: al,
+      missingMaterial: mm, missingNtp: mn, missingBoth: mb,
+    }
   }
 
   return {

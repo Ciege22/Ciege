@@ -14,6 +14,13 @@ import { EmailSettings, DEFAULT_EMAIL, loadEmailSettings, applyEmailRouting } fr
 
 // Same colors as the deck's charts so the page reads like the slides.
 const COLORS = { plan: '#A6A6A6', forecast: '#124191', actual: '#70AD47' }
+// "All forecasted" is one orange bar, stacked in four shades by readiness.
+const ORANGE = {
+  qualified: '#C2410C',   // has NTP + material (the same HOPs as the blue bar)
+  noMaterial: '#F08C00',  // has NTP, waiting on material
+  noNtp: '#FFB84D',       // has material, waiting on NTP
+  neither: '#FFD9A0',     // waiting on both
+}
 
 const EMPTY_ROWS: unknown[][] = []
 
@@ -26,33 +33,73 @@ function niceMax(v: number): number {
 }
 
 function CxChart({ title, series, plan }: { title: string; series: CxSeries; plan: Record<string, number> }) {
-  const W = 1000, H = 340
-  const m = { top: 30, right: 16, bottom: 50, left: 38 }
+  const W = 1000, H = 380
+  const m = { top: 30, right: 16, bottom: 78, left: 38 }
   const plotW = W - m.left - m.right
   const plotH = H - m.top - m.bottom
   const planVals = series.labels.map(l => plan[l] ?? 0)
-  const yMax = niceMax(Math.max(1, ...planVals, ...series.forecast, ...series.actual))
+  const yMax = niceMax(Math.max(1, ...planVals, ...series.allForecast, ...series.forecast, ...series.actual))
   const ticks: number[] = []
   const step = yMax <= 10 ? 1 : 5
   for (let t = 0; t <= yMax; t += step) ticks.push(t)
   const groupW = plotW / series.labels.length
-  const barW = Math.min(22, (groupW * 0.78) / 3)
+  const barW = Math.min(20, (groupW * 0.84) / 4)
   const y = (v: number) => m.top + plotH - (v / yMax) * plotH
+  const base = m.top + plotH
+  const barX = (i: number, idx: number) => m.left + i * groupW + (groupW - barW * 4) / 2 + idx * barW
 
-  const bars = (vals: number[], idx: number, color: string, name: string) =>
+  const simpleBars = (vals: number[], idx: number, color: string, name: string) =>
     vals.map((v, i) => {
       if (!v || v <= 0) return null
-      const gx = m.left + i * groupW + (groupW - barW * 3) / 2
-      const x = gx + idx * barW
+      const x = barX(i, idx)
       return (
         <g key={`${name}-${i}`}>
-          <rect x={x} y={y(v)} width={barW} height={Math.max(0, m.top + plotH - y(v))} fill={color}>
+          <rect x={x} y={y(v)} width={barW} height={Math.max(0, base - y(v))} fill={color}>
             <title>{`${series.labels[i]} · ${name}: ${v}`}</title>
           </rect>
           <text x={x + barW / 2} y={y(v) - 4} textAnchor="middle" fontSize="11" fill="#111827">{v}</text>
         </g>
       )
     })
+
+  // The orange "All forecasted" bar: one bar, stacked bottom-to-top as
+  // qualified / waiting on material / waiting on NTP / waiting on both.
+  const allBars = series.allForecast.map((total, i) => {
+    if (!total || total <= 0) return null
+    const x = barX(i, 1)
+    const parts: [number, string, string][] = [
+      [series.forecast[i], ORANGE.qualified, 'Qualified (NTP + material)'],
+      [series.missingMaterial[i], ORANGE.noMaterial, 'Waiting on material'],
+      [series.missingNtp[i], ORANGE.noNtp, 'Waiting on NTP'],
+      [series.missingBoth[i], ORANGE.neither, 'Waiting on NTP + material'],
+    ]
+    let acc = 0
+    return (
+      <g key={`all-${i}`}>
+        {parts.map(([v, color, name]) => {
+          if (!v || v <= 0) return null
+          const top = y(acc + v)
+          const h = y(acc) - top
+          acc += v
+          return (
+            <g key={name}>
+              <rect x={x} y={top} width={barW} height={Math.max(0, h)} fill={color}>
+                <title>{`${series.labels[i]} · ${name}: ${v} (all forecasted: ${total})`}</title>
+              </rect>
+              {h >= 12 && (
+                <text x={x + barW / 2} y={top + h / 2 + 3} textAnchor="middle" fontSize="9"
+                  fill={color === ORANGE.qualified ? '#FFFFFF' : '#111827'}>{v}</text>
+              )}
+            </g>
+          )
+        })}
+        <text x={x + barW / 2} y={y(total) - 4} textAnchor="middle" fontSize="11" fontWeight="bold" fill="#111827">{total}</text>
+      </g>
+    )
+  })
+
+  const legend: [string, string][] = [['Plan', COLORS.plan], ['All forecasted', ORANGE.noMaterial], ['Qualified forecasted', COLORS.forecast], ['Actual', COLORS.actual]]
+  const stackKey: [string, string][] = [['NTP + material', ORANGE.qualified], ['Waiting on material', ORANGE.noMaterial], ['Waiting on NTP', ORANGE.noNtp], ['Waiting on both', ORANGE.neither]]
 
   return (
     <div className="rounded-xl bg-white p-4 shadow-lg">
@@ -65,19 +112,27 @@ function CxChart({ title, series, plan }: { title: string; series: CxSeries; pla
             <text x={m.left - 6} y={y(t) + 4} textAnchor="end" fontSize="12" fill="#6B7280">{t}</text>
           </g>
         ))}
-        {bars(planVals, 0, COLORS.plan, 'Plan')}
-        {bars(series.forecast, 1, COLORS.forecast, 'Forecast')}
-        {bars(series.actual, 2, COLORS.actual, 'Actual')}
+        {simpleBars(planVals, 0, COLORS.plan, 'Plan')}
+        {allBars}
+        {simpleBars(series.forecast, 2, COLORS.forecast, 'Qualified forecasted')}
+        {simpleBars(series.actual, 3, COLORS.actual, 'Actual')}
         {series.labels.map((l, i) => (
-          <text key={l} x={m.left + i * groupW + groupW / 2} y={H - m.bottom + 18} textAnchor="middle" fontSize="12" fill="#6B7280">
+          <text key={l} x={m.left + i * groupW + groupW / 2} y={base + 18} textAnchor="middle" fontSize="12" fill="#6B7280">
             {l.includes('+') ? l : l.replace(/^(\w{3})\/(\d\d)$/, '$2-$1')}
           </text>
         ))}
-        <line x1={m.left} x2={W - m.right} y1={m.top + plotH} y2={m.top + plotH} stroke="#9CA3AF" />
-        {[['Plan', COLORS.plan], ['Forecast', COLORS.forecast], ['Actual', COLORS.actual]].map(([name, color], i) => (
-          <g key={name} transform={`translate(${W / 2 - 120 + i * 90}, ${H - 12})`}>
+        <line x1={m.left} x2={W - m.right} y1={base} y2={base} stroke="#9CA3AF" />
+        {legend.map(([name, color], i) => (
+          <g key={name} transform={`translate(${W / 2 - 250 + i * 135}, ${H - 38})`}>
             <rect width="10" height="10" y="-9" fill={color} />
             <text x="15" fontSize="12" fill="#374151">{name}</text>
+          </g>
+        ))}
+        <text x={W / 2 - 250} y={H - 12} fontSize="11" fill="#6B7280">All forecasted =</text>
+        {stackKey.map(([name, color], i) => (
+          <g key={name} transform={`translate(${W / 2 - 160 + i * 118}, ${H - 12})`}>
+            <rect width="9" height="9" y="-8" fill={color} />
+            <text x="13" fontSize="11" fill="#6B7280">{name}</text>
           </g>
         ))}
       </svg>
@@ -199,30 +254,44 @@ export default function PipelineTab() {
     const done = kind === 'starts' ? data.startedHops : data.completedHops
     const totals = {
       plan: sum(s.labels.map(l => plan[kind][l] ?? 0)),
+      allForecast: sum(s.allForecast),
       forecast: sum(s.forecast),
       actual: sum(s.actual),
     }
+    const allNow = at(s.allForecast, thisKey)
+    const qualNow = at(s.forecast, thisKey)
+    const waiting = { material: at(s.missingMaterial, thisKey), ntp: at(s.missingNtp, thisKey), both: at(s.missingBoth, thisKey) }
+    const lines = [
+      `${monthName(prev)} – ${at(s.actual, prevKey)} HOPs ${verb}`,
+      `${monthName(now)} – ${plan[kind][thisKey] ?? 0} planned, ${allNow} forecasted (${qualNow} qualified), ${at(s.actual, thisKey)} ${verb}`,
+    ]
+    if (allNow - qualNow > 0) {
+      lines.push(`${monthName(now)} not yet qualified – ${waiting.material} waiting on material · ${waiting.ntp} waiting on NTP · ${waiting.both} waiting on both`)
+    }
     return {
-      headline: `Monthly construction ${kind === 'starts' ? 'start' : 'completion'} activity for qualified HOPs with NTP issued and materials received.`,
-      lines: [
-        `${monthName(prev)} – ${at(s.actual, prevKey)} HOPs ${verb}`,
-        `${monthName(now)} – ${plan[kind][thisKey] ?? 0} planned, ${at(s.forecast, thisKey)} qualified, ${at(s.actual, thisKey)} ${verb}`,
-      ],
+      headline: `Monthly construction ${kind === 'starts' ? 'start' : 'completion'} activity — qualified = NTP issued and materials received.`,
+      lines,
       totalLead: `Total Cx ${kind === 'starts' ? 'Started' : 'Complete'}:`,
       totalBold: `${done} of ${data.totalHops} HOPs, ${data.totalHops - done} remaining`,
       totals,
-      totalsLine: `All months — Plan ${totals.plan} · Forecast ${totals.forecast} · Actual ${totals.actual}`,
+      totalsLine: `All months — Plan ${totals.plan} · All forecasted ${totals.allForecast} · Qualified forecasted ${totals.forecast} · Actual ${totals.actual}`,
     }
   }
 
   const totalsTiles = (kind: PlanKey) => {
     const t = info(kind)?.totals
     if (!t) return null
+    const tiles: [string, number, string][] = [
+      ['Plan total', t.plan, '#D1D5DB'],
+      ['All forecasted total', t.allForecast, '#FDBA74'],
+      ['Qualified forecasted total', t.forecast, '#60A5FA'],
+      ['Actual total', t.actual, COLORS.actual],
+    ]
     return (
-      <div className="grid grid-cols-3 gap-3">
-        {([['Plan total', t.plan, COLORS.plan], ['Forecast total', t.forecast, COLORS.forecast], ['Actual total', t.actual, COLORS.actual]] as const).map(([label, v, color]) => (
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        {tiles.map(([label, v, color]) => (
           <div key={label} className="rounded-xl border border-gray-700 bg-gray-900 p-3 text-center">
-            <div className="text-2xl font-bold" style={{ color: color === COLORS.plan ? '#D1D5DB' : color === COLORS.forecast ? '#60A5FA' : color }}>{v}</div>
+            <div className="text-2xl font-bold" style={{ color }}>{v}</div>
             <div className="text-xs font-semibold text-gray-300 mt-0.5">{label}</div>
             <div className="text-[11px] text-gray-500">all months on the chart</div>
           </div>
@@ -292,7 +361,7 @@ export default function PipelineTab() {
     const { to, cc } = applyEmailRouting(emailSettings.routing, 'pipelineChartsEmail', [], [])
 
     const section = (name: string, c: NonNullable<typeof starts>) =>
-      `${name} — all months: Plan ${c.totals.plan} | Forecast ${c.totals.forecast} | Actual ${c.totals.actual}\n` +
+      `${name} — all months: Plan ${c.totals.plan} | All forecasted ${c.totals.allForecast} | Qualified forecasted ${c.totals.forecast} | Actual ${c.totals.actual}\n` +
       [...c.lines, `${c.totalLead} ${c.totalBold}`].map(l => `  • ${l}`).join('\n')
     const body =
       '[Press Ctrl+V here to paste the charts, then delete this line]\n\n' +
@@ -334,8 +403,8 @@ export default function PipelineTab() {
         </div>
         <div className="md:col-span-2 text-sm text-gray-400 self-end">
           These charts rebuild from the tracker every time it loads or refreshes — update your forecasts in the tracker,
-          click Refresh from SharePoint, and the bars move. Forecast bars count only HOPs with both NTP and materials;
-          Actual bars count every HOP.
+          click Refresh from SharePoint, and the bars move. Orange = everything forecasted for the month, stacked by what each HOP
+          is still waiting on; blue = only the qualified HOPs (NTP and materials both in hand); green = actuals for every HOP.
         </div>
       </div>
 
