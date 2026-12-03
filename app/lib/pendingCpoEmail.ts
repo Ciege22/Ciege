@@ -11,6 +11,8 @@ export interface PendingCpoHop {
   pathId: string
   ms15f: string // forecast start date, already formatted M/D/YYYY
   daysOut: number | null
+  // The tracker's 'NTP is waiting on' comment for this HOP (blank when none).
+  ntpWaitingOn: string
   // One entry per physical site row for this HOP (normally two), so the email
   // can show which side has a Service CPO and which is still missing.
   serviceCpos: ServiceCpoEntry[]
@@ -55,6 +57,15 @@ export function buildHopServiceCpoMap(rows: unknown[][]): Map<string, ServiceCpo
   return out
 }
 
+// A tracker comment can contain line breaks and runs of spaces; flatten it to
+// one tidy line so it can't break the email layout, and cap its length so one
+// very long note can't push the whole draft past what a mailto link can carry.
+function oneLine(text: string, max = 240): string {
+  const flat = String(text ?? '').replace(/\s+/g, ' ').trim()
+  if (!flat || flat.toLowerCase() === 'nan') return ''
+  return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat
+}
+
 function todayStr(): string {
   const d = new Date()
   return `${d.getMonth() + 1}/${d.getDate()}/${d.getFullYear()}`
@@ -86,6 +97,7 @@ export function buildPendingCpoEmailMailto(
     h.serviceCpos.forEach(c => {
       body += `Service CPO (${c.siteName || '—'}): ${c.cpoNumber || 'Not yet received'}\n`
     })
+    body += `NTP is waiting on: ${oneLine(h.ntpWaitingOn) || '—'}\n`
     body += `\n`
   })
   body += `Thank you,\nCJ`

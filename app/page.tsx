@@ -647,6 +647,7 @@ function PendingCpoEmailBar({ hops, trackerRawRows }: { hops: HopDetail[]; track
       const cpoMap = buildHopServiceCpoMap(trackerRawRows)
       const items = hops.map(h => ({
         hop: h.hop, pathId: h.pathId, ms15f: h.ms15f, daysOut: h.daysOut,
+        ntpWaitingOn: h.ntpWaitingOn,
         serviceCpos: cpoMap.get(h.hop) ?? [],
       }))
       window.location.href = buildPendingCpoEmailMailto(items, ccList, routing)
