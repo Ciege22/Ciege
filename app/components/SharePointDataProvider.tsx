@@ -6,7 +6,7 @@ import { graphLoginRequest } from '../lib/msalConfig'
 import { useMsalReady } from '../lib/msalReady'
 import {
   readNamedFileWithMetadata, getNamedFileMetadata, timeoutMsFor, type SharePointFileKey,
-  SharePointRateLimitError, SharePointCancelledError,
+  SharePointRateLimitError, SharePointCancelledError, SharePointAuthError,
 } from '../lib/sharepoint'
 import {
   parseTrackerWorkbook, parseDecomWorkbook, parseCrWorkbook, parseSpoWorkbook, parseScopWorkbook,
@@ -189,7 +189,11 @@ export function SharePointDataProvider({ children }: { children: ReactNode }) {
 
   const SILENT_TOKEN_TIMEOUT_MS = 15_000
 
-  const getAccessToken = useCallback(async (): Promise<string> => {
+  // forceRefresh skips MSAL's cached access token and gets a new one from
+  // Microsoft. Used after SharePoint answers 401: MSAL can't tell a cached
+  // token has been revoked or expired early, so a plain retry would keep
+  // sending the same rejected token forever.
+  const getAccessToken = useCallback(async (forceRefresh = false): Promise<string> => {
     const account = accounts[0]
     if (!account) throw new Error('Not signed in with a Nokia account.')
     console.time('[sp-timing] msal acquireTokenSilent')
@@ -200,7 +204,7 @@ export function SharePointDataProvider({ children }: { children: ReactNode }) {
     })
     try {
       const result = await Promise.race([
-        instance.acquireTokenSilent({ ...graphLoginRequest, account }),
+        instance.acquireTokenSilent({ ...graphLoginRequest, account, forceRefresh }),
         timeoutPromise,
       ])
       console.timeEnd('[sp-timing] msal acquireTokenSilent')
@@ -252,7 +256,7 @@ export function SharePointDataProvider({ children }: { children: ReactNode }) {
       revalidateStatus: isBackground ? 'running' : 'idle',
     })
     try {
-      const accessToken = await getAccessToken()
+      let accessToken = await getAccessToken()
 
       const control = { signal: controller.signal, timeoutMs: timeoutMsFor(key) }
       const readOnce = () => readNamedFileWithMetadata(accessToken, key, control)
@@ -266,6 +270,12 @@ export function SharePointDataProvider({ children }: { children: ReactNode }) {
           // One retry after the server-specified delay — a second
           // failure surfaces as a real error instead of retrying forever.
           await new Promise(resolve => setTimeout(resolve, err.retryAfterSeconds * 1000))
+          ;({ buffer, metadata } = await readOnce())
+        } else if (err instanceof SharePointAuthError) {
+          // 401: the cached token was rejected. Get a genuinely new one
+          // (falls back to the sign-in popup if Microsoft needs you to
+          // sign in again) and retry once; a second 401 surfaces normally.
+          accessToken = await getAccessToken(true)
           ;({ buffer, metadata } = await readOnce())
         } else {
           throw err
@@ -355,10 +365,18 @@ export function SharePointDataProvider({ children }: { children: ReactNode }) {
     abortControllers.current[key] = controller
     patchFile(key, { revalidateStatus: 'running', phaseStartedAt: new Date().toISOString() })
     try {
-      const accessToken = await getAccessToken()
+      let accessToken = await getAccessToken()
       // Always the cheap 45s budget here regardless of file — this is a
       // tiny metadata-only call even for CR.
-      const meta = await getNamedFileMetadata(accessToken, key, { signal: controller.signal, timeoutMs: 45_000 })
+      let meta
+      try {
+        meta = await getNamedFileMetadata(accessToken, key, { signal: controller.signal, timeoutMs: 45_000 })
+      } catch (err) {
+        if (!(err instanceof SharePointAuthError)) throw err
+        // Rejected cached token — force a new one and retry once.
+        accessToken = await getAccessToken(true)
+        meta = await getNamedFileMetadata(accessToken, key, { signal: controller.signal, timeoutMs: 45_000 })
+      }
       if (compareAgainst && meta.lastModifiedDateTime === compareAgainst) {
         // Bug fix, 11/2026: this branch used to leave `loading`/`phase`/
         // `fromCache` exactly as the caller set them before calling here —
