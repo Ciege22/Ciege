@@ -20,7 +20,7 @@
 // Every page now reads through one of the FILES entries below instead of
 // the old loadTrackerSnapshot()/chunked report_snapshots calls.
 
-const GRAPH_BASE = 'https://graph.microsoft.com/v1.0'
+export const GRAPH_BASE = 'https://graph.microsoft.com/v1.0'
 
 // NAMDS removed, 11/3/2026 — spo moved to viaeroWireless (same site as
 // everything else) and nothing else referenced NAMDS.
@@ -226,7 +226,7 @@ async function assertGraphOk(res: Response, ctx: { siteUrl: string; fileKey?: st
   throw new GraphApiError(ctx.context, detail)
 }
 
-async function resolveSiteId(accessToken: string, siteUrl: string, control: FetchControl): Promise<string> {
+export async function resolveSiteId(accessToken: string, siteUrl: string, control: FetchControl): Promise<string> {
   const cached = siteIdCache.get(siteUrl)
   if (cached) return cached
 

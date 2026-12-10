@@ -10,6 +10,7 @@ import BackToDashboard from '../components/BackToDashboard'
 import MicrosoftLogin from '../components/MicrosoftLogin'
 import { graphLoginRequest } from '../lib/msalConfig'
 import { detectScopHeaderRow } from '../lib/scop'
+import { probeFileAccess, type ProbeStep } from '../lib/sharepointProbe'
 import {
   readNamedFile, getNamedFileMetadata, listFolderChildren, FILES, SITES,
   type SharePointFileKey, type FolderChild,
@@ -121,6 +122,12 @@ export default function SharePointTestPage() {
   const [folderError, setFolderError] = useState<string | null>(null)
   const [folderResult, setFolderResult] = useState<FolderChild[] | null>(null)
 
+  // Access check — tries each way of reading the selected file and shows
+  // only the HTTP status per step (never file contents).
+  const [probeRunning, setProbeRunning] = useState(false)
+  const [probeSteps, setProbeSteps] = useState<ProbeStep[] | null>(null)
+  const [probeError, setProbeError] = useState<string | null>(null)
+
   const busy = inProgress !== InteractionStatus.None
 
   async function getAccessToken(): Promise<string> {
@@ -165,6 +172,20 @@ export default function SharePointTestPage() {
       else setError(err instanceof Error ? err.message : 'Read failed.')
     } finally {
       setLoading(false)
+    }
+  }
+
+  async function runProbe() {
+    setProbeError(null)
+    setProbeSteps([])
+    setProbeRunning(true)
+    try {
+      const accessToken = await getAccessToken()
+      await probeFileAccess(accessToken, fileKey, setProbeSteps)
+    } catch (err) {
+      setProbeError(err instanceof Error ? err.message : 'Check failed.')
+    } finally {
+      setProbeRunning(false)
     }
   }
 
@@ -214,6 +235,31 @@ export default function SharePointTestPage() {
           {error && (
             <p className="bg-red-950 border border-red-700 text-red-200 text-sm rounded-lg p-3">{error}</p>
           )}
+
+          <div className="border-t border-gray-700 pt-3 space-y-2">
+            <p className="text-gray-500 text-xs">
+              Access check — tries each way of reading the file above (file info, direct download,
+              signed-in download, Excel API) and shows the status of each. No file contents are shown.
+            </p>
+            <button onClick={runProbe} disabled={probeRunning || busy}
+              className="bg-purple-700 hover:bg-purple-600 disabled:opacity-40 text-white text-sm font-semibold rounded px-4 py-2">
+              {probeRunning ? 'Checking…' : `Run access check on "${fileKey}"`}
+            </button>
+            {probeError && (
+              <p className="bg-red-950 border border-red-700 text-red-200 text-sm rounded-lg p-3">{probeError}</p>
+            )}
+            {probeSteps && probeSteps.length > 0 && (
+              <ul className="space-y-1.5">
+                {probeSteps.map(st => (
+                  <li key={st.name} className={`text-xs rounded border p-2 ${st.ok ? 'border-emerald-800 bg-emerald-950/40 text-emerald-200' : 'border-red-800 bg-red-950/40 text-red-200'}`}>
+                    <span className="font-semibold">{st.ok ? '✅' : '❌'} {st.name}</span>
+                    <span className="text-gray-400"> — {st.status ?? 'no response'}</span>
+                    <div className="mt-0.5 text-gray-300 break-words">{st.detail}</div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
 
           {result && (
             <div className="text-sm text-gray-300 space-y-1 border-t border-gray-700 pt-3">
