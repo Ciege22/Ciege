@@ -15,6 +15,11 @@ import { buildMaterialWatchEmailMailto, buildHopHardwarePoMap } from './lib/mate
 import { buildNtpUrgentEmailMailto } from './lib/ntpUrgentEmail'
 import { buildVendorConflictEmailMailto } from './lib/vendorConflictEmail'
 import { buildPendingCpoEmailMailto, buildHopServiceCpoMap } from './lib/pendingCpoEmail'
+import {
+  computeOverdue, cellFilled, combineNotes, maxDaysLate, overdueSummary, buildOverdueMilestonesEmail,
+  type OverdueItem,
+} from './lib/overdueMilestones'
+import { openMailtoSafely } from './lib/openMailto'
 import { useSharePointFile } from './components/SharePointDataProvider'
 import MicrosoftLogin from './components/MicrosoftLogin'
 import SharePointSourceLine from './components/SharePointSourceLine'
@@ -268,6 +273,9 @@ interface HopDetail {
   vendorConflictDetail: string,
   currentMonthFc: boolean, currentMonthAct: boolean,
   currentMonthFcStart: boolean, currentMonthActStart: boolean,
+  // Milestones Overdue tile: the site CM, the tracker's CX Notes (both site
+  // rows combined) and every milestone that is past its date without an actual.
+  cm: string, notes: string, overdue: OverdueItem[],
 }
 
 // Clicking the widget opens the same "sites" modal every other dashboard tile
@@ -333,7 +341,7 @@ function NebraskaWidget({ hopDetails, onOpenModal }: {
 // lighter self-contained version scoped to this one popup instead of a
 // saved-view system.
 type ModalSortDir = 'asc' | 'desc'
-type ModalColKind = 'text' | 'date' | 'bool' | 'spo'
+type ModalColKind = 'text' | 'date' | 'bool' | 'spo' | 'number'
 
 interface ModalCol {
   key: string
@@ -358,6 +366,17 @@ const MODAL_COLUMNS: ModalCol[] = [
   { key: 'spo', label: 'SPO', kind: 'spo', get: h => computeSpoStatus(h.hasSpo, h.hasCpo, h.hasSpoRequest).label },
 ]
 
+// The Milestones Overdue tile's list adds four columns on the end — which
+// milestone(s) are late, how late the worst one is, the site CM, and the
+// tracker's CX Notes. Every other tile's list is unchanged.
+const OVERDUE_TITLE = 'Milestones Overdue'
+const OVERDUE_COLUMNS: ModalCol[] = [
+  { key: 'cm', label: 'CM', kind: 'text', get: h => h.cm },
+  { key: 'overdue', label: 'Overdue', kind: 'text', get: h => overdueSummary(h.overdue) },
+  { key: 'daysLate', label: 'Days Late', kind: 'number', get: h => String(maxDaysLate(h.overdue)) },
+  { key: 'notes', label: 'Notes', kind: 'text', get: h => h.notes },
+]
+
 function modalDateValue(text: string): number | null {
   if (!text) return null
   const t = new Date(text.trim()).getTime()
@@ -378,9 +397,12 @@ function modalRowMatches(h: HopDetail, col: ModalCol, filterVal: string): boolea
 }
 
 function HopsModal({ title, hops, onClose, footer }: { title: string; hops: HopDetail[]; onClose: () => void; footer?: React.ReactNode }) {
+  const isOverdue = title === OVERDUE_TITLE
+  const columns = isOverdue ? [...MODAL_COLUMNS, ...OVERDUE_COLUMNS] : MODAL_COLUMNS
   const [filters, setFilters] = useState<Record<string, string>>({})
-  const [sortKey, setSortKey] = useState<string | null>(null)
-  const [sortDir, setSortDir] = useState<ModalSortDir>('asc')
+  // The overdue list opens worst-first; every other list opens unsorted.
+  const [sortKey, setSortKey] = useState<string | null>(isOverdue ? 'daysLate' : null)
+  const [sortDir, setSortDir] = useState<ModalSortDir>(isOverdue ? 'desc' : 'asc')
 
   const toggleSort = (key: string) => {
     if (sortKey !== key) { setSortKey(key); setSortDir('asc'); return }
@@ -391,9 +413,9 @@ function HopsModal({ title, hops, onClose, footer }: { title: string; hops: HopD
   const activeFilterCount = Object.values(filters).filter(Boolean).length
   const clearAll = () => { setFilters({}); setSortKey(null) }
 
-  const visible = MODAL_COLUMNS.reduce((rows, col) => rows.filter(h => modalRowMatches(h, col, filters[col.key] || '')), hops)
+  const visible = columns.reduce((rows, col) => rows.filter(h => modalRowMatches(h, col, filters[col.key] || '')), hops)
 
-  const sortCol = sortKey ? MODAL_COLUMNS.find(c => c.key === sortKey) : null
+  const sortCol = sortKey ? columns.find(c => c.key === sortKey) : null
   if (sortCol) {
     const dirMul = sortDir === 'asc' ? 1 : -1
     visible.sort((a, b) => {
@@ -410,6 +432,7 @@ function HopsModal({ title, hops, onClose, footer }: { title: string; hops: HopD
       let cmp: number
       if (sortCol.kind === 'bool') cmp = Number(sortCol.getBool?.(a)) - Number(sortCol.getBool?.(b))
       else if (sortCol.kind === 'spo') cmp = modalSpoRank(a) - modalSpoRank(b)
+      else if (sortCol.kind === 'number') cmp = (parseFloat(sortCol.get(a)) || 0) - (parseFloat(sortCol.get(b)) || 0)
       else cmp = sortCol.get(a).localeCompare(sortCol.get(b))
       return cmp * dirMul
     })
@@ -440,7 +463,7 @@ function HopsModal({ title, hops, onClose, footer }: { title: string; hops: HopD
             <table className="w-full text-xs text-left">
               <thead className="sticky top-0 bg-gray-800 text-gray-400 z-10">
                 <tr>
-                  {MODAL_COLUMNS.map(col => (
+                  {columns.map(col => (
                     <th key={col.key} className="px-3 py-2 align-top font-normal">
                       <button onClick={() => toggleSort(col.key)}
                         className="flex items-center gap-1 font-semibold text-gray-300 hover:text-white whitespace-nowrap">
@@ -476,7 +499,7 @@ function HopsModal({ title, hops, onClose, footer }: { title: string; hops: HopD
               </thead>
               <tbody>
                 {visible.length === 0 ? (
-                  <tr><td colSpan={MODAL_COLUMNS.length} className="px-3 py-10 text-center text-gray-500">No sites match the current filters.</td></tr>
+                  <tr><td colSpan={columns.length} className="px-3 py-10 text-center text-gray-500">No sites match the current filters.</td></tr>
                 ) : visible.map((h, i) => (
                   <tr key={h.hop + i} className={i % 2 === 0 ? 'bg-gray-900' : 'bg-gray-850'}>
                     <td className="px-3 py-1.5 font-mono text-white">{h.hop}</td>
@@ -499,6 +522,14 @@ function HopsModal({ title, hops, onClose, footer }: { title: string; hops: HopD
                         return <span className="text-red-400">✗</span>
                       })()}
                     </td>
+                    {isOverdue && (
+                      <>
+                        <td className="px-3 py-1.5 text-gray-300 whitespace-nowrap">{h.cm || '—'}</td>
+                        <td className="px-3 py-1.5 text-red-300">{overdueSummary(h.overdue)}</td>
+                        <td className="px-3 py-1.5 text-red-400 font-semibold">{maxDaysLate(h.overdue)}d</td>
+                        <td className="px-3 py-1.5 text-gray-400 max-w-[260px] truncate" title={h.notes}>{h.notes || '—'}</td>
+                      </>
+                    )}
                   </tr>
                 ))}
               </tbody>
@@ -624,6 +655,55 @@ function VendorConflictEmailBar({ hops }: { hops: HopDetail[] }) {
         className="bg-orange-700 hover:bg-orange-600 disabled:opacity-40 text-white text-sm font-semibold rounded px-4 py-2 whitespace-nowrap">
         {sending ? 'Opening…' : '✉️ Email Vendor Conflict'}
       </button>
+    </div>
+  )
+}
+
+// Milestones Overdue tile's modal footer — a count chip per milestone type plus
+// one email to the CMs/team asking them to confirm actuals or give a new
+// forecast. Long lists go through openMailtoSafely (full text on the clipboard,
+// Ctrl+V into the draft) since a mail link can't carry a few dozen HOPs.
+function OverdueMilestonesEmailBar({ hops }: { hops: HopDetail[] }) {
+  const [routing, setRouting] = useState<Record<string, EmailRouting> | undefined>(undefined)
+  const [ccList, setCcList] = useState<string[]>([])
+  const [status, setStatus] = useState('')
+
+  useEffect(() => {
+    loadEmailSettings().then(e => { setRouting(e.routing); setCcList(e.ccList) }).catch(() => {})
+  }, [])
+
+  const kinds = ['Start', 'Complete', 'Material', 'NTP', 'MSS', 'Power-Up'] as const
+  const counts = kinds.map(k => [k, hops.filter(h => h.overdue.some(o => o.kind === k)).length] as const)
+
+  const send = () => {
+    const mail = buildOverdueMilestonesEmail(
+      hops.map(h => ({ hop: h.hop, pathId: h.pathId, cm: h.cm, notes: h.notes, overdue: h.overdue })),
+      ccList, routing,
+    )
+    const result = openMailtoSafely(mail.to, mail.cc, mail.subject, mail.body)
+    setStatus(
+      result === 'copied' ? '✓ Draft opened. The full email is on your clipboard — click the body, press Ctrl+A, then Ctrl+V.'
+        : result === 'truncated' ? '⚠ Draft opened but only the start fit — copy the list from the table instead.'
+        : '',
+    )
+  }
+
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <div className="flex gap-2 flex-wrap text-xs">
+          {counts.map(([k, n]) => (
+            <span key={k} className="bg-gray-800 border border-gray-700 rounded-full px-3 py-1 text-gray-300">
+              {k} <b className={n > 0 ? 'text-red-400' : 'text-gray-500'}>{n}</b>
+            </span>
+          ))}
+        </div>
+        <button onClick={send} disabled={hops.length === 0}
+          className="bg-orange-700 hover:bg-orange-600 disabled:opacity-40 text-white text-sm font-semibold rounded px-4 py-2 whitespace-nowrap">
+          ✉️ Email Overdue Milestones
+        </button>
+      </div>
+      {status && <p className="text-xs text-gray-400">{status}</p>}
     </div>
   )
 }
@@ -806,6 +886,12 @@ export default function Home() {
     const ssECol      = col('Samsung Schedule Complete')
     const awSCol      = col('Allwave Schedule Start')
     const awECol      = col('Allwave Schedule Complete')
+    // Milestones Overdue tile (see app/lib/overdueMilestones.ts). A column the
+    // tracker doesn't have is simply not checked, never treated as "missing".
+    const matFcCol    = col('Material Forecast +4ish')
+    const mssCol      = col('MSS Completed NMS Ready')
+    const powerUpCol  = col('Power-Up Completion')
+    const cxNotesCol  = headers.findIndex(h => String(h).trim().replace(/^'+|'+$/g, '') === 'CX Notes:')
 
     console.log('[kpi] headerRow index:', headerRow)
     console.log('[kpi] ntpCol index:', ntpCol)
@@ -972,6 +1058,7 @@ export default function Home() {
       materialWatch: boolean, vendorConflict: boolean, vendorConflictDetail: string,
       currentMonthFc: boolean, currentMonthAct: boolean,
       currentMonthFcStart: boolean, currentMonthActStart: boolean,
+      cm: string, notes: string, overdue: OverdueItem[],
     }[] = []
     hopRows.forEach((rows2) => {
       const row = pickHopRow(rows2) as unknown[]
@@ -1015,6 +1102,16 @@ export default function Home() {
           checkV('Allwave', awS, awE)
         }
       })
+      const overdue = computeOverdue({
+        today: new Date(),
+        ms15f, ms15a, ms16f, ms16a, hasNtp,
+        materialForecast: matFcCol !== -1 ? parseD(row[matFcCol]) : null,
+        hasMaterialReceived: !!(matDate && matDate.getFullYear() >= 2020),
+        mssTracked: mssCol !== -1,
+        mssDone: rows2.some(r => cellFilled((r as unknown[])[mssCol], parseD)),
+        powerUpTracked: powerUpCol !== -1,
+        powerUpDone: rows2.some(r => cellFilled((r as unknown[])[powerUpCol], parseD)),
+      })
       details.push({
         hop: String(row[hopCol] || '').trim(),
         // Strips the leading/trailing apostrophe Excel "force text"
@@ -1041,6 +1138,9 @@ export default function Home() {
         currentMonthAct: !!(ms16a && ms16a.getMonth() === currentMonth && ms16a.getFullYear() === currentYear),
         currentMonthFcStart: !!(ms15f && ms15f.getMonth() === currentMonth && ms15f.getFullYear() === currentYear),
         currentMonthActStart: !!(ms15a && ms15a.getMonth() === currentMonth && ms15a.getFullYear() === currentYear),
+        cm: String(row[cmCol] || '').trim(),
+        notes: cxNotesCol !== -1 ? combineNotes(rows2.map(r => (r as unknown[])[cxNotesCol])) : '',
+        overdue,
       })
     })
     setHopDetails(details)
@@ -1765,11 +1865,12 @@ export default function Home() {
                 </div>
 
                 {/* Row 3 — Actions */}
-                <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+                <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
                   {[
                     { label: 'Needs SPO Requested', value: filteredKpis!.needsSpoRequest, color: filteredKpis!.needsSpoRequest > 0 ? 'text-yellow-400' : 'text-green-400', sub: 'CPO in hand — request the SPO', filter: (h: typeof hopDetails[0]) => h.needsSpoRequest },
                     { label: 'Pending CPO', value: filteredKpis!.pendingCpo, color: filteredKpis!.pendingCpo > 0 ? 'text-red-400' : 'text-green-400', sub: 'no CPO yet', filter: (h: typeof hopDetails[0]) => h.pendingCpo },
                     { label: 'Material Watch', value: filteredKpis!.materialWatch, color: filteredKpis!.materialWatch > 0 ? 'text-orange-400' : 'text-green-400', sub: 'no mat ≤14d to start', filter: (h: typeof hopDetails[0]) => h.materialWatch },
+                    { label: OVERDUE_TITLE, value: filteredDetails.filter(h => h.overdue.length > 0).length, color: filteredDetails.some(h => h.overdue.length > 0) ? 'text-red-400' : 'text-green-400', sub: 'HOPs with a past-due milestone', filter: (h: typeof hopDetails[0]) => h.overdue.length > 0 },
                     { label: 'Vendor Conflicts', value: filteredKpis!.vendorConflicts, color: filteredKpis!.vendorConflicts > 0 ? 'text-red-400' : 'text-green-400', sub: 'Samsung/ITW on site at start', filter: (h: typeof hopDetails[0]) => h.vendorConflict },
                     { label: 'Open Actions', value: filteredKpis!.openActions, color: 'text-blue-400', sub: 'from HOP Readiness', filter: () => false },
                   ].map(({ label, value, color, sub, filter }) => (
@@ -2224,6 +2325,7 @@ export default function Home() {
               : modalTitle === 'NTP Urgent' ? <NtpUrgentEmailBar hops={modalHops} />
               : modalTitle === 'Vendor Conflicts' ? <VendorConflictEmailBar hops={modalHops} />
               : modalTitle === 'Pending CPO' ? <PendingCpoEmailBar hops={modalHops} trackerRawRows={trackerRawRows} />
+              : modalTitle === OVERDUE_TITLE ? <OverdueMilestonesEmailBar hops={modalHops} />
               : undefined
           }
         />
