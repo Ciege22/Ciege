@@ -24,6 +24,8 @@ export const GRAPH_BASE = 'https://graph.microsoft.com/v1.0'
 
 // NAMDS removed, 11/3/2026 — spo moved to viaeroWireless (same site as
 // everything else) and nothing else referenced NAMDS.
+import { columnLetters, planRowChunks, buildWorkbookBuffer, type RangeBlock } from './excelApiConvert'
+
 export const SITES = {
   viaeroWireless: 'nokianam.sharepoint.com/sites/viaero-wireless2',
 } as const
@@ -271,6 +273,7 @@ export interface SharePointFileMetadata {
 }
 
 interface DriveItemResponse {
+  id?: string
   lastModifiedDateTime: string
   size: number
   '@microsoft.graph.downloadUrl'?: string
@@ -325,15 +328,128 @@ export async function readNamedFile(accessToken: string, key: SharePointFileKey,
   }
 }
 
+// ─────────────────────────────────────────────
+// Excel API read (fallback) — added 12/10/2026.
+//
+// SharePoint started answering 401 to BOTH ways of downloading the file's
+// bytes (the DriveItem's pre-authenticated link and Graph /content) while
+// the same signed-in token could still read the workbook through Graph's
+// Excel API (confirmed on /sharepoint-test: file info 200, both downloads
+// 401, Excel API 200). So when a download is refused, the sheet the app
+// needs is read as cell values via the Excel API, rebuilt into a small
+// in-memory .xlsx, and passed to the exact same parsers. Read-only (no
+// workbook session, no writes), nothing stored.
+// ─────────────────────────────────────────────
+
+// Which sheet each file's parser works from (mirrors sharepointParsers.ts)
+// and, for the two files whose parser only keeps fixed columns, how many
+// columns need reading at all.
+function pickSheet(key: SharePointFileKey, names: string[]): string | null {
+  switch (key) {
+    case 'tracker': return names.includes('HOPs') ? 'HOPs' : null
+    case 'decom': return names.find(n => n.trim() === 'R&R - Link Drop Off Status') ?? null
+    case 'scop': return names.includes('HOPs') ? 'HOPs' : (names.find(n => n.trim().toLowerCase() === 'hops') ?? null)
+    case 'cr': return names.includes('CR Tracker') ? 'CR Tracker' : (names[0] ?? null)
+    case 'spo': return names.includes('NDPd_NAM_003_Viaero_SPO_Report') ? 'NDPd_NAM_003_Viaero_SPO_Report' : (names[0] ?? null)
+  }
+}
+const EXCEL_MAX_COLUMNS: Partial<Record<SharePointFileKey, number>> = { cr: 32, spo: 52 }
+
+const EXCEL_CELLS_PER_REQUEST = 40_000
+const EXCEL_CONCURRENCY = 3
+const EXCEL_MAX_ROWS = 200_000
+
+class ExcelPayloadTooLargeError extends Error {}
+
+async function excelGraphJson<T>(url: string, accessToken: string, site: string, control: FetchControl, context: string): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetchWithTimeout(url, { headers: { Authorization: `Bearer ${accessToken}` } }, control, context)
+    if (res.ok) return res.json() as Promise<T>
+    if ((res.status === 429 || res.status === 503 || res.status === 504) && attempt < 3) {
+      const wait = Number(res.headers.get('Retry-After')) || 2 * (attempt + 1)
+      await new Promise(r => setTimeout(r, Math.min(wait, 30) * 1000))
+      continue
+    }
+    try {
+      await assertGraphOk(res, { siteUrl: site, context: `Excel API failed (${context})` })
+    } catch (err) {
+      if (err instanceof GraphApiError && (err.detail.status === 413 || /payload|too\s*large|size\s*limit/i.test(`${err.detail.code} ${err.detail.message}`))) {
+        throw new ExcelPayloadTooLargeError(err.message)
+      }
+      throw err
+    }
+    throw new GraphApiError(`Excel API failed (${context})`, { status: res.status, code: '', message: res.statusText })
+  }
+}
+
+export async function readNamedFileViaExcelApi(
+  accessToken: string, key: SharePointFileKey, itemId: string, control: FetchControl,
+): Promise<ArrayBuffer> {
+  const { site, path } = FILES[key]
+  const siteId = await resolveSiteId(accessToken, site, control)
+  const wbUrl = `${GRAPH_BASE}/sites/${siteId}/drive/items/${itemId}/workbook`
+
+  const sheets = await excelGraphJson<{ value: { id: string; name: string }[] }>(
+    `${wbUrl}/worksheets?$select=id,name`, accessToken, site, control, `listing sheets in ${path}`)
+  const sheet = pickSheet(key, sheets.value.map(v => v.name))
+  if (!sheet) throw new Error(`The sheet this file needs was not found in ${path} (found: ${sheets.value.map(v => v.name).join(', ')}).`)
+  const sheetUrl = `${wbUrl}/worksheets('${encodeURIComponent(sheet.replace(/'/g, "''"))}')`
+
+  // valuesOnly: ignore formatted-but-empty cells, so a sheet whose formatting
+  // runs to Excel's last row doesn't look a million rows tall.
+  const used = await excelGraphJson<{ rowCount: number; columnCount: number; rowIndex: number; columnIndex: number }>(
+    `${sheetUrl}/usedRange(valuesOnly=true)?$select=rowCount,columnCount,rowIndex,columnIndex`, accessToken, site, control, `sizing ${sheet}`)
+  const totalRows = Math.min(EXCEL_MAX_ROWS, used.rowIndex + used.rowCount)
+  const totalCols = Math.min(EXCEL_MAX_COLUMNS[key] ?? Infinity, used.columnIndex + used.columnCount)
+  if (totalRows < 1 || totalCols < 1) throw new Error(`Sheet "${sheet}" in ${path} appears to be empty.`)
+  const lastCol = columnLetters(totalCols)
+
+  const fetchBlock = async (first: number, last: number): Promise<RangeBlock[]> => {
+    const address = `A${first + 1}:${lastCol}${last + 1}`
+    try {
+      const r = await excelGraphJson<{ values: unknown[][]; numberFormat: unknown[][] }>(
+        `${sheetUrl}/range(address='${address}')?$select=values,numberFormat`, accessToken, site, control, `reading ${sheet}!${address}`)
+      return [{ firstRow: first, values: r.values, numberFormat: r.numberFormat }]
+    } catch (err) {
+      // Response too big for one call — read the two halves separately.
+      if (err instanceof ExcelPayloadTooLargeError && last > first) {
+        const mid = Math.floor((first + last) / 2)
+        return [...await fetchBlock(first, mid), ...await fetchBlock(mid + 1, last)]
+      }
+      throw err
+    }
+  }
+
+  const chunks = planRowChunks(totalRows, totalCols, EXCEL_CELLS_PER_REQUEST)
+  const blocks: RangeBlock[] = []
+  let next = 0
+  const worker = async () => {
+    while (next < chunks.length) {
+      const [first, last] = chunks[next++]
+      blocks.push(...await fetchBlock(first, last))
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(EXCEL_CONCURRENCY, chunks.length) }, worker))
+
+  blocks.sort((a, b) => a.firstRow - b.firstRow)
+  return buildWorkbookBuffer(sheet, blocks)
+}
+
+/** True for errors that mean "SharePoint won't hand over the file's bytes"
+ * — the cases worth retrying through the Excel API. Cancels, timeouts, rate
+ * limits and a genuinely missing file are NOT retried that way. */
+function isDownloadRefused(err: unknown): boolean {
+  if (err instanceof SharePointCancelledError || err instanceof SharePointTimeoutError) return false
+  if (err instanceof SharePointRateLimitError || err instanceof SharePointNotFoundError) return false
+  return err instanceof SharePointAuthError || err instanceof SharePointAccessDeniedError || err instanceof GraphApiError
+}
+
 /** Perf fix, 11/2026: one Graph API call (the DriveItem, which already
- * carries @microsoft.graph.downloadUrl) instead of two — the previous path
- * made a separate /content call AND a separate metadata call for the same
- * file every load. The downloadUrl is a pre-authenticated, time-limited
- * direct link straight to the file's bytes (no Authorization header, often
- * CDN-backed) — fetching it is a plain request, not a second Graph API
- * call. Falls back to the old two-call path only if a DriveItem somehow
- * lacks a downloadUrl (shouldn't happen for a real file, but never seen in
- * this account's tenant either way, so this is defensive, not load-bearing). */
+ * carries @microsoft.graph.downloadUrl) instead of two. The downloadUrl is a
+ * pre-authenticated, time-limited direct link to the file's bytes. If that
+ * link (and the signed-in /content call) is refused — as SharePoint started
+ * doing 12/10/2026 — the sheet is read through the Excel API instead (see
+ * readNamedFileViaExcelApi above). */
 export async function readNamedFileWithMetadata(
   accessToken: string,
   key: SharePointFileKey,
@@ -355,20 +471,24 @@ export async function readNamedFileWithMetadata(
 
   const metadata: SharePointFileMetadata = { lastModifiedDateTime: item.lastModifiedDateTime, size: item.size }
   const downloadUrl = item['@microsoft.graph.downloadUrl']
-  if (!downloadUrl) {
-    // Defensive fallback — see doc comment above.
-    const buffer = await readNamedFile(accessToken, key, control)
-    return { buffer, metadata }
-  }
 
   console.time(`[sp-timing] downloadUrl content fetch ${key}`)
-  const res = await fetchWithTimeout(downloadUrl, {}, control, `downloading ${key}`)
-  if (!res.ok) {
-    throw new GraphApiError(`Direct download failed for ${path}`, { status: res.status, code: '', message: res.statusText })
+  try {
+    if (downloadUrl) {
+      const res = await fetchWithTimeout(downloadUrl, {}, control, `downloading ${key}`)
+      if (res.ok) return { buffer: await res.arrayBuffer(), metadata }
+      console.warn(`[sp] direct download returned ${res.status} for ${key}`)
+    }
+    try {
+      return { buffer: await readNamedFile(accessToken, key, control), metadata }
+    } catch (err) {
+      if (!item.id || !isDownloadRefused(err)) throw err
+      console.warn(`[sp] signed-in download refused for ${key} — reading through the Excel API instead`, err)
+    }
+    return { buffer: await readNamedFileViaExcelApi(accessToken, key, item.id, control), metadata }
+  } finally {
+    console.timeEnd(`[sp-timing] downloadUrl content fetch ${key}`)
   }
-  const buffer = await res.arrayBuffer()
-  console.timeEnd(`[sp-timing] downloadUrl content fetch ${key}`)
-  return { buffer, metadata }
 }
 
 export interface FolderChild {
