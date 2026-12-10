@@ -364,7 +364,15 @@ export async function readNamedFileWithMetadata(
   console.time(`[sp-timing] downloadUrl content fetch ${key}`)
   const res = await fetchWithTimeout(downloadUrl, {}, control, `downloading ${key}`)
   if (!res.ok) {
-    throw new GraphApiError(`Direct download failed for ${path}`, { status: res.status, code: '', message: res.statusText })
+    // The pre-authenticated link can be refused (a 401 with an empty body was
+    // seen 12/2026 even though the Graph metadata call just succeeded with the
+    // same token). The signed-in /content download reads the same file, so use
+    // it instead of failing the whole refresh. If the token really is bad,
+    // that call raises the proper "sign in again" error.
+    console.warn(`[sp] direct download returned ${res.status} for ${key}; falling back to authenticated download`)
+    console.timeEnd(`[sp-timing] downloadUrl content fetch ${key}`)
+    const buffer = await readNamedFile(accessToken, key, control)
+    return { buffer, metadata }
   }
   const buffer = await res.arrayBuffer()
   console.timeEnd(`[sp-timing] downloadUrl content fetch ${key}`)
