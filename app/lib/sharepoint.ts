@@ -438,41 +438,68 @@ export async function readNamedFileViaExcelApi(
     const sheetName: string = sheet
     const sheetUrl = `${wbUrl}/worksheets('${encodeURIComponent(sheetName.replace(/'/g, "''"))}')`
 
-    // valuesOnly: ignore formatted-but-empty cells, so a sheet whose formatting
-    // runs to Excel's last row doesn't look a million rows tall.
-    const used = await call<{ rowCount: number; columnCount: number; rowIndex: number; columnIndex: number }>(
-      `${sheetUrl}/usedRange(valuesOnly=true)?$select=rowCount,columnCount,rowIndex,columnIndex`, `sizing ${sheetName}`)
-    const totalRows = Math.min(EXCEL_MAX_ROWS, used.rowIndex + used.rowCount)
-    const totalCols = Math.min(EXCEL_MAX_COLUMNS[key] ?? Infinity, used.columnIndex + used.columnCount)
-    if (totalRows < 1 || totalCols < 1) throw new Error(`Sheet "${sheetName}" in ${path} appears to be empty.`)
-    const lastCol = columnLetters(totalCols)
-
-    const fetchBlock = async (first: number, last: number): Promise<RangeBlock[]> => {
-      const address = `A${first + 1}:${lastCol}${last + 1}`
-      try {
-        const r = await call<{ values: unknown[][]; numberFormat: unknown[][] }>(
-          `${sheetUrl}/range(address='${address}')?$select=values,numberFormat`, `reading ${sheetName}!${address}`)
-        return [{ firstRow: first, values: r.values, numberFormat: r.numberFormat }]
-      } catch (err) {
-        // Response too big for one call — read the two halves separately.
-        if (err instanceof ExcelPayloadTooLargeError && last > first) {
-          const mid = Math.floor((first + last) / 2)
-          return [...await fetchBlock(first, mid), ...await fetchBlock(mid + 1, last)]
+    const fixedCols = EXCEL_MAX_COLUMNS[key]
+    // Reads one block of rows (zero-based, inclusive) over `lastCol` columns.
+    const makeFetchBlock = (lastCol: string) => {
+      const fetchBlock = async (first: number, last: number): Promise<RangeBlock[]> => {
+        const address = `A${first + 1}:${lastCol}${last + 1}`
+        try {
+          const r = await call<{ values: unknown[][]; numberFormat: unknown[][] }>(
+            `${sheetUrl}/range(address='${address}')?$select=values,numberFormat`, `reading ${sheetName}!${address}`)
+          return [{ firstRow: first, values: r.values, numberFormat: r.numberFormat }]
+        } catch (err) {
+          // Response too big for one call — read the two halves separately.
+          if (err instanceof ExcelPayloadTooLargeError && last > first) {
+            const mid = Math.floor((first + last) / 2)
+            return [...await fetchBlock(first, mid), ...await fetchBlock(mid + 1, last)]
+          }
+          throw err
         }
-        throw err
       }
+      return fetchBlock
     }
-
-    const chunks = planRowChunks(totalRows, totalCols, EXCEL_CELLS_PER_REQUEST)
     const blocks: RangeBlock[] = []
-    let next = 0
-    const worker = async () => {
-      while (next < chunks.length) {
-        const [first, last] = chunks[next++]
-        blocks.push(...await fetchBlock(first, last))
+
+    if (big && fixedCols) {
+      // Big file whose parser keeps only the first `fixedCols` columns (CR,
+      // SPO): do NOT ask Excel for the sheet's used range — scanning a heavy
+      // sheet for its last cell is exactly what timed out (504) on the CR
+      // file. Read the known columns in row blocks, a few at a time, and stop
+      // at the first block that is entirely empty.
+      const fetchBlock = makeFetchBlock(columnLetters(fixedCols))
+      const perChunk = Math.max(1, Math.floor(EXCEL_CELLS_PER_REQUEST / fixedCols))
+      const isBlank = (bs: RangeBlock[]) => bs.every(b => b.values.every(row => row.every(v => v === '' || v === null || v === undefined)))
+      let start = 0
+      let finished = false
+      while (!finished && start < EXCEL_MAX_ROWS) {
+        const wave = Array.from({ length: EXCEL_CONCURRENCY }, (_, i) => [start + i * perChunk, start + (i + 1) * perChunk - 1] as const)
+        const results = await Promise.all(wave.map(([f, l]) => fetchBlock(f, l)))
+        for (const bs of results) {
+          if (isBlank(bs)) { finished = true; break }
+          blocks.push(...bs)
+        }
+        start += EXCEL_CONCURRENCY * perChunk
       }
+      if (blocks.length === 0) throw new Error(`Sheet "${sheetName}" in ${path} appears to be empty.`)
+    } else {
+      // valuesOnly: ignore formatted-but-empty cells, so a sheet whose formatting
+      // runs to Excel's last row doesn't look a million rows tall.
+      const used = await call<{ rowCount: number; columnCount: number; rowIndex: number; columnIndex: number }>(
+        `${sheetUrl}/usedRange(valuesOnly=true)?$select=rowCount,columnCount,rowIndex,columnIndex`, `sizing ${sheetName}`)
+      const totalRows = Math.min(EXCEL_MAX_ROWS, used.rowIndex + used.rowCount)
+      const totalCols = Math.min(fixedCols ?? Infinity, used.columnIndex + used.columnCount)
+      if (totalRows < 1 || totalCols < 1) throw new Error(`Sheet "${sheetName}" in ${path} appears to be empty.`)
+      const fetchBlock = makeFetchBlock(columnLetters(totalCols))
+      const chunks = planRowChunks(totalRows, totalCols, EXCEL_CELLS_PER_REQUEST)
+      let next = 0
+      const worker = async () => {
+        while (next < chunks.length) {
+          const [first, last] = chunks[next++]
+          blocks.push(...await fetchBlock(first, last))
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(EXCEL_CONCURRENCY, chunks.length) }, worker))
     }
-    await Promise.all(Array.from({ length: Math.min(EXCEL_CONCURRENCY, chunks.length) }, worker))
 
     blocks.sort((a, b) => a.firstRow - b.firstRow)
     return buildWorkbookBuffer(sheetName, blocks)
