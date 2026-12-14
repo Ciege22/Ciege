@@ -407,6 +407,7 @@ const PREFERRED_SHEET: Partial<Record<SharePointFileKey, string>> = {
 
 export async function readNamedFileViaExcelApi(
   accessToken: string, key: SharePointFileKey, itemId: string, control: FetchControl, fileSize = 0,
+  capture?: (blocks: RangeBlock[]) => void, // diagnostics only (/sharepoint-test column check)
 ): Promise<ArrayBuffer> {
   const { site, path } = FILES[key]
   const siteId = await resolveSiteId(accessToken, site, control)
@@ -502,6 +503,7 @@ export async function readNamedFileViaExcelApi(
     }
 
     blocks.sort((a, b) => a.firstRow - b.firstRow)
+    capture?.(blocks)
     return buildWorkbookBuffer(sheetName, blocks)
   } finally {
     if (sessionId) {
@@ -511,6 +513,14 @@ export async function readNamedFileViaExcelApi(
       }).catch(() => {})
     }
   }
+}
+
+/** Looks up a file's drive-item id and size (used by the diagnostics page). */
+export async function getNamedFileItem(accessToken: string, key: SharePointFileKey, control: FetchControl = DEFAULT_CONTROL): Promise<{ id: string; size: number }> {
+  const { site, path } = FILES[key]
+  const item = await fetchDriveItem(accessToken, site, path, control)
+  if (!item.id) throw new Error(`No item id returned for ${path}.`)
+  return { id: item.id, size: item.size }
 }
 
 /** True for errors that mean "SharePoint won't hand over the file's bytes"

@@ -10,7 +10,7 @@ import BackToDashboard from '../components/BackToDashboard'
 import MicrosoftLogin from '../components/MicrosoftLogin'
 import { graphLoginRequest } from '../lib/msalConfig'
 import { detectScopHeaderRow } from '../lib/scop'
-import { probeFileAccess, type ProbeStep } from '../lib/sharepointProbe'
+import { probeFileAccess, checkColumns, type ProbeStep } from '../lib/sharepointProbe'
 import {
   readNamedFile, getNamedFileMetadata, listFolderChildren, FILES, SITES,
   type SharePointFileKey, type FolderChild,
@@ -128,6 +128,12 @@ export default function SharePointTestPage() {
   const [probeSteps, setProbeSteps] = useState<ProbeStep[] | null>(null)
   const [probeError, setProbeError] = useState<string | null>(null)
 
+  // Column check — structure only (counts and number formats, never values).
+  const [colHeaders, setColHeaders] = useState('Construction Complete Actual, Service provider')
+  const [colRunning, setColRunning] = useState(false)
+  const [colLines, setColLines] = useState<string[] | null>(null)
+  const [colError, setColError] = useState<string | null>(null)
+
   const busy = inProgress !== InteractionStatus.None
 
   async function getAccessToken(): Promise<string> {
@@ -186,6 +192,20 @@ export default function SharePointTestPage() {
       setProbeError(err instanceof Error ? err.message : 'Check failed.')
     } finally {
       setProbeRunning(false)
+    }
+  }
+
+  async function runColumnCheck() {
+    setColError(null)
+    setColLines(null)
+    setColRunning(true)
+    try {
+      const accessToken = await getAccessToken()
+      setColLines(await checkColumns(accessToken, fileKey, colHeaders.split(',').map(h => h.trim()).filter(Boolean)))
+    } catch (err) {
+      setColError(err instanceof Error ? err.message : 'Column check failed.')
+    } finally {
+      setColRunning(false)
     }
   }
 
@@ -257,6 +277,26 @@ export default function SharePointTestPage() {
                     <div className="mt-0.5 text-gray-300 break-words">{st.detail}</div>
                   </li>
                 ))}
+              </ul>
+            )}
+          </div>
+
+          <div className="border-t border-gray-700 pt-3 space-y-2">
+            <p className="text-gray-500 text-xs">
+              Column check — reads the file above the way the app does and reports, per column header
+              (comma-separated), how many cells are blank, dates, numbers or text, and the number formats
+              Excel reports. Counts only — no cell values are shown.
+            </p>
+            <input value={colHeaders} onChange={e => setColHeaders(e.target.value)}
+              className="w-full bg-gray-800 text-white text-sm rounded px-2 py-1.5 border border-gray-600" />
+            <button onClick={runColumnCheck} disabled={colRunning || busy}
+              className="bg-amber-700 hover:bg-amber-600 disabled:opacity-40 text-white text-sm font-semibold rounded px-4 py-2">
+              {colRunning ? 'Checking…' : `Run column check on "${fileKey}"`}
+            </button>
+            {colError && <p className="bg-red-950 border border-red-700 text-red-200 text-sm rounded-lg p-3">{colError}</p>}
+            {colLines && (
+              <ul className="space-y-1 text-xs text-gray-200 bg-gray-950 border border-gray-700 rounded p-2">
+                {colLines.map((l, i) => <li key={i} className="break-words">{l}</li>)}
               </ul>
             )}
           </div>

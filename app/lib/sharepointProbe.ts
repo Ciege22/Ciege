@@ -3,8 +3,9 @@
 // message for each — never any file contents or cell values. Built to answer
 // "which step is being refused with a 401, and would the Excel API get through
 // where the file download doesn't?" without changing how the real app loads.
+import { isDateFormat, type RangeBlock } from './excelApiConvert'
 import {
-  FILES, GRAPH_BASE, resolveSiteId, pickSheet, type SharePointFileKey, type FetchControl,
+  FILES, GRAPH_BASE, resolveSiteId, pickSheet, getNamedFileItem, readNamedFileViaExcelApi, type SharePointFileKey, type FetchControl,
 } from './sharepoint'
 
 export interface ProbeStep {
@@ -145,4 +146,58 @@ export async function probeFileAccess(
     }
   }
   return steps
+}
+
+// ─────────────────────────────────────────────
+// Column check — STRUCTURE ONLY. For each requested column header it reports
+// how many cells are blank / date-formatted numbers / plain numbers / text /
+// true-false, plus the distinct number formats Excel reports. It never prints
+// a cell value (no HOP names, dates or amounts), so a screenshot of it can be
+// shared safely. Reads through the same Excel API path the app now uses.
+// ─────────────────────────────────────────────
+export async function checkColumns(accessToken: string, key: SharePointFileKey, headers: string[]): Promise<string[]> {
+  const out: string[] = []
+  const { id, size } = await getNamedFileItem(accessToken, key)
+  let blocks: RangeBlock[] = []
+  await readNamedFileViaExcelApi(accessToken, key, id, control, size, b => { blocks = b })
+  const rows: unknown[][] = []
+  const fmts: unknown[][] = []
+  blocks.forEach(b => b.values.forEach((r, i) => { rows[b.firstRow + i] = r; fmts[b.firstRow + i] = b.numberFormat[i] ?? [] }))
+  out.push(`Rows read: ${rows.length}`)
+
+  const wanted = headers.map(h => h.trim().toLowerCase()).filter(Boolean)
+  let headerRow = -1
+  for (let r = 0; r < Math.min(rows.length, 25) && headerRow < 0; r++) {
+    if ((rows[r] ?? []).some(c => typeof c === 'string' && wanted.includes(c.trim().toLowerCase()))) headerRow = r
+  }
+  if (headerRow < 0) { out.push(`None of these headers were found in the first 25 rows: ${headers.join(' | ')}`); return out }
+  out.push(`Header row found at sheet row ${headerRow + 1}.`)
+  const headerCells = (rows[headerRow] ?? []).map(c => String(c ?? '').trim())
+
+  for (const h of headers) {
+    const lc = h.trim().toLowerCase()
+    const col = headerCells.findIndex(c => c.toLowerCase() === lc)
+    if (col < 0) {
+      const near = headerCells.filter(c => c && lc.split(/\s+/).some(w => w.length > 3 && c.toLowerCase().includes(w)))
+      out.push(`"${h}": NOT FOUND. Similar headers: ${near.join(' | ') || '(none)'}`)
+      continue
+    }
+    const t = { blank: 0, dateNum: 0, plainNum: 0, text: 0, bool: 0 }
+    const fmtCount = new Map<string, number>()
+    let nokia = 0
+    for (let r = headerRow + 1; r < rows.length; r++) {
+      const v = (rows[r] ?? [])[col]
+      const f = String((fmts[r] ?? [])[col] ?? '')
+      if (v === '' || v === null || v === undefined) { t.blank++; continue }
+      if (typeof v === 'number') {
+        if (isDateFormat(f)) t.dateNum++; else t.plainNum++
+        fmtCount.set(f, (fmtCount.get(f) ?? 0) + 1)
+      } else if (typeof v === 'boolean') t.bool++
+      else { t.text++; if (String(v).trim().toLowerCase() === 'nokia') nokia++ }
+    }
+    const topFmts = Array.from(fmtCount.entries()).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([f, n]) => `"${f}" x${n}`).join(', ')
+    out.push(`"${h}" (col ${col + 1}): blank ${t.blank} · date-formatted numbers ${t.dateNum} · plain numbers ${t.plainNum} · text ${t.text} · true/false ${t.bool}`
+      + (nokia ? ` · text equal to "Nokia": ${nokia}` : '') + (topFmts ? ` · number formats: ${topFmts}` : ''))
+  }
+  return out
 }
