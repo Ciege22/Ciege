@@ -361,12 +361,27 @@ const EXCEL_MAX_ROWS = 200_000
 
 class ExcelPayloadTooLargeError extends Error {}
 
-async function excelGraphJson<T>(url: string, accessToken: string, site: string, control: FetchControl, context: string): Promise<T> {
+interface ExcelCallOpts { method?: 'POST'; body?: unknown; sessionId?: string }
+
+async function excelGraphJson<T>(
+  url: string, accessToken: string, site: string, control: FetchControl, context: string, opts: ExcelCallOpts = {},
+): Promise<T> {
+  const headers: Record<string, string> = { Authorization: `Bearer ${accessToken}` }
+  if (opts.sessionId) headers['workbook-session-id'] = opts.sessionId
+  if (opts.body !== undefined) headers['Content-Type'] = 'application/json'
   for (let attempt = 0; ; attempt++) {
-    const res = await fetchWithTimeout(url, { headers: { Authorization: `Bearer ${accessToken}` } }, control, context)
-    if (res.ok) return res.json() as Promise<T>
-    if ((res.status === 429 || res.status === 503 || res.status === 504) && attempt < 3) {
-      const wait = Number(res.headers.get('Retry-After')) || 2 * (attempt + 1)
+    const res = await fetchWithTimeout(url, {
+      method: opts.method ?? 'GET', headers, body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    }, control, context)
+    if (res.ok) return (res.status === 204 ? {} : await res.json()) as T
+    // 504 "MaxRequestDurationExceeded": Excel Online ran out of time opening
+    // a big workbook (the ~30MB CR file). It usually keeps loading in the
+    // background, so later tries answer quickly — retry patiently rather than
+    // failing on the first one. 429/503 are ordinary throttling.
+    const gatewayTimeout = res.status === 504
+    if ((res.status === 429 || res.status === 503 || gatewayTimeout) && attempt < (gatewayTimeout ? 5 : 3)) {
+      const wait = gatewayTimeout ? 5 * (attempt + 1) : (Number(res.headers.get('Retry-After')) || 2 * (attempt + 1))
+      console.warn(`[sp] Excel API ${res.status} (${context}) — retry ${attempt + 1} in ${Math.min(wait, 30)}s`)
       await new Promise(r => setTimeout(r, Math.min(wait, 30) * 1000))
       continue
     }
@@ -382,57 +397,93 @@ async function excelGraphJson<T>(url: string, accessToken: string, site: string,
   }
 }
 
+// Files bigger than this are "big" for the Excel API: opening them is slow,
+// so they get a read-only workbook session (opened once, reused by every
+// request) and skip the separate list-the-sheets call.
+const EXCEL_BIG_FILE_BYTES = 8 * 1024 * 1024
+const PREFERRED_SHEET: Partial<Record<SharePointFileKey, string>> = {
+  cr: 'CR Tracker', spo: 'NDPd_NAM_003_Viaero_SPO_Report', tracker: 'HOPs', scop: 'HOPs',
+}
+
 export async function readNamedFileViaExcelApi(
-  accessToken: string, key: SharePointFileKey, itemId: string, control: FetchControl,
+  accessToken: string, key: SharePointFileKey, itemId: string, control: FetchControl, fileSize = 0,
 ): Promise<ArrayBuffer> {
   const { site, path } = FILES[key]
   const siteId = await resolveSiteId(accessToken, site, control)
   const wbUrl = `${GRAPH_BASE}/sites/${siteId}/drive/items/${itemId}/workbook`
 
-  const sheets = await excelGraphJson<{ value: { id: string; name: string }[] }>(
-    `${wbUrl}/worksheets?$select=id,name`, accessToken, site, control, `listing sheets in ${path}`)
-  const sheet = pickSheet(key, sheets.value.map(v => v.name))
-  if (!sheet) throw new Error(`The sheet this file needs was not found in ${path} (found: ${sheets.value.map(v => v.name).join(', ')}).`)
-  const sheetUrl = `${wbUrl}/worksheets('${encodeURIComponent(sheet.replace(/'/g, "''"))}')`
-
-  // valuesOnly: ignore formatted-but-empty cells, so a sheet whose formatting
-  // runs to Excel's last row doesn't look a million rows tall.
-  const used = await excelGraphJson<{ rowCount: number; columnCount: number; rowIndex: number; columnIndex: number }>(
-    `${sheetUrl}/usedRange(valuesOnly=true)?$select=rowCount,columnCount,rowIndex,columnIndex`, accessToken, site, control, `sizing ${sheet}`)
-  const totalRows = Math.min(EXCEL_MAX_ROWS, used.rowIndex + used.rowCount)
-  const totalCols = Math.min(EXCEL_MAX_COLUMNS[key] ?? Infinity, used.columnIndex + used.columnCount)
-  if (totalRows < 1 || totalCols < 1) throw new Error(`Sheet "${sheet}" in ${path} appears to be empty.`)
-  const lastCol = columnLetters(totalCols)
-
-  const fetchBlock = async (first: number, last: number): Promise<RangeBlock[]> => {
-    const address = `A${first + 1}:${lastCol}${last + 1}`
+  const big = fileSize > EXCEL_BIG_FILE_BYTES
+  let sessionId: string | undefined
+  if (big) {
+    // Read-only session (persistChanges: false) — nothing is ever written to
+    // the file. Best effort: if it can't be opened, carry on without one.
     try {
-      const r = await excelGraphJson<{ values: unknown[][]; numberFormat: unknown[][] }>(
-        `${sheetUrl}/range(address='${address}')?$select=values,numberFormat`, accessToken, site, control, `reading ${sheet}!${address}`)
-      return [{ firstRow: first, values: r.values, numberFormat: r.numberFormat }]
+      const sess = await excelGraphJson<{ id?: string }>(
+        `${wbUrl}/createSession`, accessToken, site, control, `opening ${path}`, { method: 'POST', body: { persistChanges: false } })
+      sessionId = sess.id
     } catch (err) {
-      // Response too big for one call — read the two halves separately.
-      if (err instanceof ExcelPayloadTooLargeError && last > first) {
-        const mid = Math.floor((first + last) / 2)
-        return [...await fetchBlock(first, mid), ...await fetchBlock(mid + 1, last)]
+      console.warn('[sp] could not open a read-only workbook session — continuing without one', err)
+    }
+  }
+  const call = <T,>(url: string, context: string) =>
+    excelGraphJson<T>(url, accessToken, site, control, context, { sessionId })
+
+  try {
+    let sheet: string | null = big ? (PREFERRED_SHEET[key] ?? null) : null
+    if (!sheet) {
+      const sheets = await call<{ value: { id: string; name: string }[] }>(`${wbUrl}/worksheets?$select=id,name`, `listing sheets in ${path}`)
+      sheet = pickSheet(key, sheets.value.map(v => v.name))
+      if (!sheet) throw new Error(`The sheet this file needs was not found in ${path} (found: ${sheets.value.map(v => v.name).join(', ')}).`)
+    }
+    const sheetName: string = sheet
+    const sheetUrl = `${wbUrl}/worksheets('${encodeURIComponent(sheetName.replace(/'/g, "''"))}')`
+
+    // valuesOnly: ignore formatted-but-empty cells, so a sheet whose formatting
+    // runs to Excel's last row doesn't look a million rows tall.
+    const used = await call<{ rowCount: number; columnCount: number; rowIndex: number; columnIndex: number }>(
+      `${sheetUrl}/usedRange(valuesOnly=true)?$select=rowCount,columnCount,rowIndex,columnIndex`, `sizing ${sheetName}`)
+    const totalRows = Math.min(EXCEL_MAX_ROWS, used.rowIndex + used.rowCount)
+    const totalCols = Math.min(EXCEL_MAX_COLUMNS[key] ?? Infinity, used.columnIndex + used.columnCount)
+    if (totalRows < 1 || totalCols < 1) throw new Error(`Sheet "${sheetName}" in ${path} appears to be empty.`)
+    const lastCol = columnLetters(totalCols)
+
+    const fetchBlock = async (first: number, last: number): Promise<RangeBlock[]> => {
+      const address = `A${first + 1}:${lastCol}${last + 1}`
+      try {
+        const r = await call<{ values: unknown[][]; numberFormat: unknown[][] }>(
+          `${sheetUrl}/range(address='${address}')?$select=values,numberFormat`, `reading ${sheetName}!${address}`)
+        return [{ firstRow: first, values: r.values, numberFormat: r.numberFormat }]
+      } catch (err) {
+        // Response too big for one call — read the two halves separately.
+        if (err instanceof ExcelPayloadTooLargeError && last > first) {
+          const mid = Math.floor((first + last) / 2)
+          return [...await fetchBlock(first, mid), ...await fetchBlock(mid + 1, last)]
+        }
+        throw err
       }
-      throw err
+    }
+
+    const chunks = planRowChunks(totalRows, totalCols, EXCEL_CELLS_PER_REQUEST)
+    const blocks: RangeBlock[] = []
+    let next = 0
+    const worker = async () => {
+      while (next < chunks.length) {
+        const [first, last] = chunks[next++]
+        blocks.push(...await fetchBlock(first, last))
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(EXCEL_CONCURRENCY, chunks.length) }, worker))
+
+    blocks.sort((a, b) => a.firstRow - b.firstRow)
+    return buildWorkbookBuffer(sheetName, blocks)
+  } finally {
+    if (sessionId) {
+      // Best effort, fire-and-forget.
+      fetch(`${wbUrl}/closeSession`, {
+        method: 'POST', headers: { Authorization: `Bearer ${accessToken}`, 'workbook-session-id': sessionId },
+      }).catch(() => {})
     }
   }
-
-  const chunks = planRowChunks(totalRows, totalCols, EXCEL_CELLS_PER_REQUEST)
-  const blocks: RangeBlock[] = []
-  let next = 0
-  const worker = async () => {
-    while (next < chunks.length) {
-      const [first, last] = chunks[next++]
-      blocks.push(...await fetchBlock(first, last))
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(EXCEL_CONCURRENCY, chunks.length) }, worker))
-
-  blocks.sort((a, b) => a.firstRow - b.firstRow)
-  return buildWorkbookBuffer(sheet, blocks)
 }
 
 /** True for errors that mean "SharePoint won't hand over the file's bytes"
@@ -485,7 +536,7 @@ export async function readNamedFileWithMetadata(
       if (!item.id || !isDownloadRefused(err)) throw err
       console.warn(`[sp] signed-in download refused for ${key} — reading through the Excel API instead`, err)
     }
-    return { buffer: await readNamedFileViaExcelApi(accessToken, key, item.id, control), metadata }
+    return { buffer: await readNamedFileViaExcelApi(accessToken, key, item.id, control, item.size), metadata }
   } finally {
     console.timeEnd(`[sp-timing] downloadUrl content fetch ${key}`)
   }
