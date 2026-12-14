@@ -219,10 +219,10 @@ export async function checkColumns(accessToken: string, key: SharePointFileKey, 
         const L = columnLetters(col + 1)
         const first = headerRow + 2, last = headerRow + 81
         const res = await timedFetch(
-          `${sheetUrl}/range(address='${L}${first}:${L}${last}')?$select=values,valueTypes,numberFormat`,
+          `${sheetUrl}/range(address='${L}${first}:${L}${last}')?$select=values,valueTypes,numberFormat,formulas`,
           { headers: { Authorization: `Bearer ${accessToken}` } })
         if (!res.ok) { out.push(`Deep check "${h}": ${await errorDetail(res)}`); continue }
-        const j = await res.json() as { values: unknown[][]; valueTypes: unknown[][]; numberFormat: unknown[][] }
+        const j = await res.json() as { values: unknown[][]; valueTypes: unknown[][]; numberFormat: unknown[][]; formulas?: unknown[][] }
         const vt = new Map<string, number>(), fm = new Map<string, number>(), cls = new Map<string, number>()
         j.values.forEach((row, i) => {
           const v = row[0]
@@ -240,6 +240,15 @@ export async function checkColumns(accessToken: string, key: SharePointFileKey, 
         })
         const fmt = (m: Map<string, number>) => Array.from(m.entries()).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([k, n]) => `${k} x${n}`).join(', ') || '(none)'
         out.push(`Deep check "${h}" (${j.values.length} rows): Excel valueTypes: ${fmt(vt)} · formats: ${fmt(fm)} · text kinds: ${fmt(cls)}`)
+        // Formula SHAPE only: how many cells are formulas, which functions they
+        // call, and whether they point at another workbook ([..]) or sheet (!).
+        // Function names only — no references, values or text are printed.
+        const fcells = (j.formulas ?? []).map(r => r[0]).filter((f): f is string => typeof f === 'string' && f.startsWith('='))
+        if (fcells.length || (j.formulas ?? []).length) {
+          const fn = new Map<string, number>()
+          fcells.forEach(f => new Set(Array.from(f.matchAll(/([A-Za-z_][A-Za-z0-9_.]*)\(/g)).map(m => m[1].toUpperCase())).forEach(n => fn.set(n, (fn.get(n) ?? 0) + 1)))
+          out.push(`  formulas in this slice: ${fcells.length} of ${j.values.length} cells · functions used: ${fmt(fn)} · point at another workbook ([..]): ${fcells.filter(f => /\[[^\]]+\]/.test(f) && !/\[#/.test(f)).length} · cross-sheet refs (!): ${fcells.filter(f => f.includes('!')).length} · longest formula: ${fcells.reduce((m, f) => Math.max(m, f.length), 0)} chars`)
+        }
       }
     }
   } catch (err) {
