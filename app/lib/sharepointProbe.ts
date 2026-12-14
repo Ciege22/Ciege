@@ -3,7 +3,7 @@
 // message for each — never any file contents or cell values. Built to answer
 // "which step is being refused with a 401, and would the Excel API get through
 // where the file download doesn't?" without changing how the real app loads.
-import { isDateFormat, type RangeBlock } from './excelApiConvert'
+import { isDateFormat, columnLetters, type RangeBlock } from './excelApiConvert'
 import {
   FILES, GRAPH_BASE, resolveSiteId, pickSheet, getNamedFileItem, readNamedFileViaExcelApi, type SharePointFileKey, type FetchControl,
 } from './sharepoint'
@@ -198,6 +198,52 @@ export async function checkColumns(accessToken: string, key: SharePointFileKey, 
     const topFmts = Array.from(fmtCount.entries()).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([f, n]) => `"${f}" x${n}`).join(', ')
     out.push(`"${h}" (col ${col + 1}): blank ${t.blank} · date-formatted numbers ${t.dateNum} · plain numbers ${t.plainNum} · text ${t.text} · true/false ${t.bool}`
       + (nokia ? ` · text equal to "Nokia": ${nokia}` : '') + (topFmts ? ` · number formats: ${topFmts}` : ''))
+  }
+
+  // Deeper look: ask Excel itself how it classifies a slice of each column
+  // (valueTypes: Empty / String / Integer / Double / Boolean / Error) next to
+  // what the app receives, over up to 80 data rows. Counts and first-character
+  // classes only — never a value.
+  try {
+    const { site } = FILES[key]
+    const siteId = await resolveSiteId(accessToken, site, control)
+    const wbUrl = `${GRAPH_BASE}/sites/${siteId}/drive/items/${id}/workbook`
+    const sheetsRes = await timedFetch(`${wbUrl}/worksheets?$select=name`, { headers: { Authorization: `Bearer ${accessToken}` } })
+    const names = ((await sheetsRes.json()) as { value?: { name: string }[] }).value?.map(v => v.name) ?? []
+    const sheet = pickSheet(key, names)
+    if (sheet) {
+      const sheetUrl = `${wbUrl}/worksheets('${encodeURIComponent(sheet.replace(/'/g, "''"))}')`
+      for (const h of headers) {
+        const col = headerCells.findIndex(c => c.toLowerCase() === h.trim().toLowerCase())
+        if (col < 0) continue
+        const L = columnLetters(col + 1)
+        const first = headerRow + 2, last = headerRow + 81
+        const res = await timedFetch(
+          `${sheetUrl}/range(address='${L}${first}:${L}${last}')?$select=values,valueTypes,numberFormat`,
+          { headers: { Authorization: `Bearer ${accessToken}` } })
+        if (!res.ok) { out.push(`Deep check "${h}": ${await errorDetail(res)}`); continue }
+        const j = await res.json() as { values: unknown[][]; valueTypes: unknown[][]; numberFormat: unknown[][] }
+        const vt = new Map<string, number>(), fm = new Map<string, number>(), cls = new Map<string, number>()
+        j.values.forEach((row, i) => {
+          const v = row[0]
+          const t = String(j.valueTypes?.[i]?.[0] ?? '?')
+          vt.set(t, (vt.get(t) ?? 0) + 1)
+          const f = String(j.numberFormat?.[i]?.[0] ?? '')
+          fm.set(f, (fm.get(f) ?? 0) + 1)
+          if (typeof v === 'string' && v !== '') {
+            const c = v.startsWith('#') ? `error-like "${v.slice(0, 12)}"`
+              : /^\d{1,4}[\/\-.]\d{1,2}[\/\-.]\d{1,4}/.test(v) ? 'date-like text'
+              : /^\d+(\.\d+)?$/.test(v) ? 'numeric text'
+              : /^[A-Za-z]/.test(v) ? 'starts with letter' : 'other text'
+            cls.set(c, (cls.get(c) ?? 0) + 1)
+          }
+        })
+        const fmt = (m: Map<string, number>) => Array.from(m.entries()).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([k, n]) => `${k} x${n}`).join(', ') || '(none)'
+        out.push(`Deep check "${h}" (${j.values.length} rows): Excel valueTypes: ${fmt(vt)} · formats: ${fmt(fm)} · text kinds: ${fmt(cls)}`)
+      }
+    }
+  } catch (err) {
+    out.push(`Deep check failed: ${err instanceof Error ? err.message : 'unknown error'}`)
   }
   return out
 }
