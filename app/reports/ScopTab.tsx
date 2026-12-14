@@ -301,6 +301,36 @@ function ScopReconciliationPanel({ trackerRows, scopRows, dataset }: {
         </p>
 
         <div>
+          <p className="mb-1 font-semibold text-gray-200">
+            All HOPs: master {r.masterTotal} vs SCOP scope {r.scopeTotal}
+          </p>
+          <p className="mb-2 text-gray-400">
+            {r.scopeInMaster} of the {r.scopeTotal} SCOP-scope HOPs match a master HOP; {r.scopeTotal - r.scopeInMaster} do not.
+            {' '}{r.masterNotInScope.length} master HOPs are outside the SCOP scope (listed here, completed or not).
+            {' '}{r.masterTotal} − {r.masterNotInScope.length} + {r.scopeTotal - r.scopeInMaster} = {r.masterTotal - r.masterNotInScope.length + (r.scopeTotal - r.scopeInMaster)}.
+          </p>
+          {r.masterNotInScope.length === 0 ? (
+            <p className="text-green-400">Every master HOP is in the SCOP scope.</p>
+          ) : (
+            <table className="w-full text-left">
+              <thead><tr className="text-gray-500">
+                <th className="py-1 pr-3">HOP (master tracker)</th><th className="pr-3">Complete in master</th><th className="pr-3">Why not in SCOP scope</th><th>Detail</th>
+              </tr></thead>
+              <tbody>
+                {r.masterNotInScope.map((n, i) => (
+                  <tr key={i} className="border-t border-gray-800 align-top">
+                    <td className="py-1 pr-3 font-mono">{n.hop}</td>
+                    <td className="pr-3">{n.complete ? 'Yes' : 'No'}</td>
+                    <td className="pr-3 text-amber-400">{REASON_LABEL[n.reason]}</td>
+                    <td>{n.detail}{n.scopName && <> SCOP spelling: <span className="font-mono">{n.scopName}</span></>}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+
+        <div>
           <p className="mb-1 font-semibold text-gray-200">Complete in master, not counted here ({r.notCounted.length})</p>
           {r.notCounted.length === 0 ? (
             <p className="text-green-400">None — every completed HOP in the master tracker is counted.</p>
@@ -324,7 +354,7 @@ function ScopReconciliationPanel({ trackerRows, scopRows, dataset }: {
         </div>
 
         <div>
-          <p className="mb-1 font-semibold text-gray-200">In the SCOP file, not found in master tracker ({r.scopNotInMaster.length})</p>
+          <p className="mb-1 font-semibold text-gray-200">In the SCOP file (any provider), not found in master tracker ({r.scopNotInMaster.length})</p>
           {r.scopNotInMaster.length === 0 ? (
             <p className="text-green-400">None — every SCOP row matched a master tracker HOP.</p>
           ) : (

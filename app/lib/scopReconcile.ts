@@ -29,7 +29,22 @@ export interface ScopOnlyItem {
   possibleMasterComplete?: boolean
 }
 
+export interface NotInScopeItem {
+  hop: string
+  reason: NotCountedReason
+  detail: string
+  scopName?: string
+  /** Completed (MS16 Ends A filled) in the master tracker. */
+  complete: boolean
+}
+
 export interface ScopReconciliation {
+  /** Nokia HOPs in the SCOP scope (what the SCOP screen reports). */
+  scopeTotal: number
+  /** Of those, how many match a master tracker HOP. */
+  scopeInMaster: number
+  /** Every master HOP that is not in the SCOP scope, complete or not. */
+  masterNotInScope: NotInScopeItem[]
   masterTotal: number
   masterComplete: number
   counted: number
@@ -96,30 +111,33 @@ export function reconcileScopWithMaster(
   const masterLoose = new Map<string, MasterHop>()
   for (const m of master.values()) { const lk = looseKey(m.name); if (!masterLoose.has(lk)) masterLoose.set(lk, m) }
 
-  let masterComplete = 0, counted = 0
-  const notCounted: NotCountedItem[] = []
-  for (const [k, m] of master) {
-    if (!m.ms16a) continue
-    masterComplete++
-    const ds = inScope.get(k)
-    if (ds && ds.isConstructionComplete) { counted++; continue }
-    if (ds) { notCounted.push({ hop: m.name, reason: 'date-not-read', detail: 'In SCOP scope, but its completion date did not count.', ms16a: m.ms16a }); continue }
-    const any = scopAll.get(k)
+  const whyNotInScope = (m: MasterHop): { reason: NotCountedReason; detail: string; scopName?: string } => {
+    const any = scopAll.get(key(m.name))
     if (any) {
       if (any.provider.toLowerCase() !== 'nokia') {
-        notCounted.push({ hop: m.name, reason: 'not-nokia', detail: `SCOP lists Service provider = "${any.provider || 'blank'}", so it is outside Nokia's scope.`, ms16a: m.ms16a })
-      } else {
-        notCounted.push({ hop: m.name, reason: 'cancelled', detail: 'SCOP marks this HOP cancelled (CXLD), so it is dropped from scope.', ms16a: m.ms16a })
+        return { reason: 'not-nokia', detail: `SCOP lists Service provider = "${any.provider || 'blank'}", so it is outside Nokia's scope.` }
       }
-      continue
+      return { reason: 'cancelled', detail: 'SCOP marks this HOP cancelled (CXLD), so it is dropped from scope.' }
     }
     const near = scopLoose.get(looseKey(m.name))
-    if (near) {
-      notCounted.push({ hop: m.name, reason: 'spelled-differently', detail: 'SCOP has this HOP under a slightly different spelling, so the two files do not match.', scopName: near, ms16a: m.ms16a })
-    } else {
-      notCounted.push({ hop: m.name, reason: 'not-in-scop', detail: 'No row for this HOP in the SCOP tracker.', ms16a: m.ms16a })
-    }
+    if (near) return { reason: 'spelled-differently', detail: 'SCOP has this HOP under a slightly different spelling, so the two files do not match.', scopName: near }
+    return { reason: 'not-in-scop', detail: 'No row for this HOP in the SCOP tracker.' }
   }
+
+  let masterComplete = 0, counted = 0
+  const notCounted: NotCountedItem[] = []
+  const masterNotInScope: NotInScopeItem[] = []
+  for (const [k, m] of master) {
+    const ds = inScope.get(k)
+    if (!ds) masterNotInScope.push({ hop: m.name, complete: !!m.ms16a, ...whyNotInScope(m) })
+    if (!m.ms16a) continue
+    masterComplete++
+    if (ds && ds.isConstructionComplete) { counted++; continue }
+    if (ds) { notCounted.push({ hop: m.name, reason: 'date-not-read', detail: 'In SCOP scope, but its completion date did not count.', ms16a: m.ms16a }); continue }
+    notCounted.push({ ...whyNotInScope(m), hop: m.name, ms16a: m.ms16a })
+  }
+  let scopeInMaster = 0
+  for (const k of inScope.keys()) if (master.has(k)) scopeInMaster++
 
   const scopNotInMaster: ScopOnlyItem[] = []
   for (const [k, s] of scopAll) {
@@ -131,5 +149,5 @@ export function reconcileScopWithMaster(
     })
   }
 
-  return { masterTotal: master.size, masterComplete, counted, notCounted, scopNotInMaster }
+  return { scopeTotal: inScope.size, scopeInMaster, masterNotInScope, masterTotal: master.size, masterComplete, counted, notCounted, scopNotInMaster }
 }
