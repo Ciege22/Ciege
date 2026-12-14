@@ -5,6 +5,7 @@ import * as XLSX from 'xlsx'
 import JSZip from 'jszip'
 import { useIsAuthenticated } from '@azure/msal-react'
 import { useSharePointFile } from '../components/SharePointDataProvider'
+import { reconcileScopWithMaster, NotCountedReason } from '../lib/scopReconcile'
 import MicrosoftLogin from '../components/MicrosoftLogin'
 import SharePointSourceLine from '../components/SharePointSourceLine'
 import {
@@ -269,11 +270,93 @@ function SimpleTable({ rows }: { rows: ScopRow[] }) {
   )
 }
 
+// ── screen-only reconciliation: master tracker vs SCOP ──────────────────────
+// Explains any gap between the dashboard's completed count and this screen's.
+// Display only — it feeds nothing: not the numbers, exports, deck or emails.
+const REASON_LABEL: Record<NotCountedReason, string> = {
+  'not-in-scop': 'Not in SCOP file',
+  'spelled-differently': 'Spelled differently',
+  'not-nokia': 'Not Nokia in SCOP',
+  'cancelled': 'Cancelled in SCOP',
+  'date-not-read': 'Date did not count',
+}
+
+function ScopReconciliationPanel({ trackerRows, scopRows, dataset }: {
+  trackerRows: unknown[][]; scopRows: unknown[][]; dataset: ScopRow[]
+}) {
+  const r = useMemo(() => reconcileScopWithMaster(trackerRows, scopRows, dataset), [trackerRows, scopRows, dataset])
+  const gap = r.masterComplete - r.counted
+  return (
+    <details className="rounded-lg border border-gray-700 bg-gray-900 px-4 py-2 text-xs text-gray-300">
+      <summary className="cursor-pointer text-sm font-semibold text-gray-200">
+        🔍 Reconciliation — master tracker vs SCOP
+        <span className={`ml-2 ${gap === 0 && r.scopNotInMaster.length === 0 ? 'text-green-400' : 'text-amber-400'}`}>
+          {r.masterComplete} complete in master · {r.counted} counted here · {gap} difference
+        </span>
+      </summary>
+      <div className="mt-3 space-y-4">
+        <p className="text-gray-400">
+          Master tracker: {r.masterTotal} DON 444 HOPs, {r.masterComplete} with MS16 Ends A. This screen counts only the
+          HOPs the SCOP tracker lists as Nokia (and not cancelled). Screen only — not used in the exports, deck or emails.
+        </p>
+
+        <div>
+          <p className="mb-1 font-semibold text-gray-200">Complete in master, not counted here ({r.notCounted.length})</p>
+          {r.notCounted.length === 0 ? (
+            <p className="text-green-400">None — every completed HOP in the master tracker is counted.</p>
+          ) : (
+            <table className="w-full text-left">
+              <thead><tr className="text-gray-500">
+                <th className="py-1 pr-3">HOP (master tracker)</th><th className="pr-3">Completed</th><th className="pr-3">Why</th><th>Detail</th>
+              </tr></thead>
+              <tbody>
+                {r.notCounted.map((n, i) => (
+                  <tr key={i} className="border-t border-gray-800 align-top">
+                    <td className="py-1 pr-3 font-mono">{n.hop}</td>
+                    <td className="pr-3">{fmtDate(n.ms16a)}</td>
+                    <td className="pr-3 text-amber-400">{REASON_LABEL[n.reason]}</td>
+                    <td>{n.detail}{n.scopName && <> SCOP spelling: <span className="font-mono">{n.scopName}</span></>}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+
+        <div>
+          <p className="mb-1 font-semibold text-gray-200">In the SCOP file, not found in master tracker ({r.scopNotInMaster.length})</p>
+          {r.scopNotInMaster.length === 0 ? (
+            <p className="text-green-400">None — every SCOP row matched a master tracker HOP.</p>
+          ) : (
+            <table className="w-full text-left">
+              <thead><tr className="text-gray-500">
+                <th className="py-1 pr-3">HOP (SCOP file)</th><th className="pr-3">Service provider</th><th>Closest master tracker match</th>
+              </tr></thead>
+              <tbody>
+                {r.scopNotInMaster.map((n, i) => (
+                  <tr key={i} className="border-t border-gray-800 align-top">
+                    <td className="py-1 pr-3 font-mono">{n.hop}</td>
+                    <td className="pr-3">{n.provider}</td>
+                    <td>{n.possibleMasterName
+                      ? <><span className="font-mono">{n.possibleMasterName}</span> — {n.possibleMasterComplete ? 'complete in master' : 'not complete in master'}</>
+                      : <span className="text-gray-500">No similar name in master</span>}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+    </details>
+  )
+}
+
 // ── main component ─────────────────────────────────────────────────────────
 
 export default function ScopTab() {
   const isAuthenticated = useIsAuthenticated()
   const scopFile = useSharePointFile('scop')
+  const trackerFile = useSharePointFile('tracker')
   const storeRows = scopFile.rows ?? EMPTY_ROWS
 
   const [scopSettings, setScopSettings] = useState<ScopSettings>(DEFAULT_SCOP)
@@ -370,6 +453,10 @@ export default function ScopTab() {
                 <span className="text-amber-400"> {scopFile.scopRepair.notFound} HOP(s) were not found in the master tracker and count as not complete.</span>
               )}
             </p>
+          )}
+
+          {scopFile.scopRepair && scopFile.scopRepair.total > 0 && trackerFile.rows && (
+            <ScopReconciliationPanel trackerRows={trackerFile.rows} scopRows={storeRows} dataset={dataset} />
           )}
 
           {/* sub-tabs */}
