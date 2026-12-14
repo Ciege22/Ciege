@@ -4,7 +4,7 @@
 // "which step is being refused with a 401, and would the Excel API get through
 // where the file download doesn't?" without changing how the real app loads.
 import {
-  FILES, GRAPH_BASE, resolveSiteId, type SharePointFileKey, type FetchControl,
+  FILES, GRAPH_BASE, resolveSiteId, pickSheet, type SharePointFileKey, type FetchControl,
 } from './sharepoint'
 
 export interface ProbeStep {
@@ -14,7 +14,7 @@ export interface ProbeStep {
   detail: string
 }
 
-const control: FetchControl = { timeoutMs: 60_000 }
+const control: FetchControl = { timeoutMs: 150_000 }
 
 async function errorDetail(res: Response): Promise<string> {
   let body = ''
@@ -88,20 +88,61 @@ export async function probeFileAccess(
   })
 
   if (itemId) {
+    // Excel API checks, each timed and tried ONCE (no retries) so the numbers
+    // show what this particular workbook can and can't do. Built for the big
+    // CR file, where Excel Online answers 504 "took too long".
     const wb = `${GRAPH_BASE}/sites/${siteId}/drive/items/${itemId}/workbook`
-    await guard('5. Excel API: list sheets', async () => {
-      const res = await timedFetch(`${wb}/worksheets?$select=name`, auth)
-      if (!res.ok) return { name: '5. Excel API: list sheets', ok: false, status: res.status, detail: await errorDetail(res) }
-      const j = await res.json() as { value?: { name: string }[] }
-      return { name: '5. Excel API: list sheets', ok: true, status: res.status, detail: `Sheets: ${(j.value ?? []).map(v => v.name).join(', ') || '(none)'}` }
-    })
-    await guard('6. Excel API: read a small range', async () => {
-      const res = await timedFetch(`${wb}/worksheets('HOPs')/range(address='A1:C3')?$select=address`, auth)
-      return {
-        name: '6. Excel API: read a small range', ok: res.ok, status: res.status,
-        detail: res.ok ? 'Range read OK (values not shown).' : await errorDetail(res),
+    const timed = async (name: string, fn: () => Promise<{ ok: boolean; status: number; detail: string }>) => {
+      const t0 = Date.now()
+      try {
+        const r = await fn()
+        push({ name, ok: r.ok, status: r.status, detail: `${r.detail} [${((Date.now() - t0) / 1000).toFixed(1)}s]` })
+      } catch (err) {
+        push({ name, ok: false, status: null, detail: `${err instanceof Error ? err.message : 'Request failed'} [${((Date.now() - t0) / 1000).toFixed(1)}s]` })
       }
+    }
+    let sheetName: string | null = null
+    await timed('5. Excel API: list sheets', async () => {
+      const res = await timedFetch(`${wb}/worksheets?$select=name`, auth)
+      if (!res.ok) return { ok: false, status: res.status, detail: await errorDetail(res) }
+      const j = await res.json() as { value?: { name: string }[] }
+      const names = (j.value ?? []).map(v => v.name)
+      sheetName = pickSheet(key, names)
+      return { ok: true, status: res.status, detail: `Sheets: ${names.join(', ') || '(none)'}. Using: ${sheetName ?? '(none matched)'}` }
     })
+    if (!sheetName) sheetName = key === 'cr' ? 'CR Tracker' : 'HOPs'
+
+    let sessionHeader: Record<string, string> = {}
+    await timed('6. Excel API: open read-only session', async () => {
+      const res = await timedFetch(`${wb}/createSession`, {
+        method: 'POST', headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ persistChanges: false }),
+      })
+      if (!res.ok) return { ok: false, status: res.status, detail: await errorDetail(res) }
+      const j = await res.json() as { id?: string }
+      if (j.id) sessionHeader = { 'workbook-session-id': j.id }
+      return { ok: true, status: res.status, detail: 'Session opened (nothing is saved to the file).' }
+    })
+
+    const sheetUrl = `${wb}/worksheets('${encodeURIComponent(String(sheetName).replace(/'/g, "''"))}')`
+    const rangeStep = (label: string, address: string, select: string) =>
+      timed(label, async () => {
+        const res = await timedFetch(`${sheetUrl}/range(address='${address}')?$select=${select}`, { headers: { Authorization: `Bearer ${accessToken}`, ...sessionHeader } })
+        return { ok: res.ok, status: res.status, detail: res.ok ? `Read OK (${address}, ${select}; values not shown).` : await errorDetail(res) }
+      })
+    await rangeStep('7. Read 3x3 cells (values only)', 'A1:C3', 'values')
+    await rangeStep('8. Read 3x3 cells (number formats only)', 'A1:C3', 'numberFormat')
+    await rangeStep('9. Read 200 rows x 32 cols (values only)', 'A1:AF200', 'values')
+    await rangeStep('10. Read 200 rows x 32 cols (values + formats)', 'A1:AF200', 'values,numberFormat')
+    await timed('11. Find the sheet\'s used range', async () => {
+      const res = await timedFetch(`${sheetUrl}/usedRange(valuesOnly=true)?$select=rowCount,columnCount`, { headers: { Authorization: `Bearer ${accessToken}`, ...sessionHeader } })
+      if (!res.ok) return { ok: false, status: res.status, detail: await errorDetail(res) }
+      const j = await res.json() as { rowCount?: number; columnCount?: number }
+      return { ok: true, status: res.status, detail: `${j.rowCount ?? '?'} rows x ${j.columnCount ?? '?'} columns` }
+    })
+    if (sessionHeader['workbook-session-id']) {
+      fetch(`${wb}/closeSession`, { method: 'POST', headers: { Authorization: `Bearer ${accessToken}`, ...sessionHeader } }).catch(() => {})
+    }
   }
   return steps
 }

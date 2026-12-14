@@ -344,7 +344,7 @@ export async function readNamedFile(accessToken: string, key: SharePointFileKey,
 // Which sheet each file's parser works from (mirrors sharepointParsers.ts)
 // and, for the two files whose parser only keeps fixed columns, how many
 // columns need reading at all.
-function pickSheet(key: SharePointFileKey, names: string[]): string | null {
+export function pickSheet(key: SharePointFileKey, names: string[]): string | null {
   switch (key) {
     case 'tracker': return names.includes('HOPs') ? 'HOPs' : null
     case 'decom': return names.find(n => n.trim() === 'R&R - Link Drop Off Status') ?? null
