@@ -13,6 +13,7 @@ import {
   getLastDecodeMeta,
 } from '../lib/sharepointParsers'
 import { readNokiaCache, writeNokiaCache, isMemoryOnlyFile } from '../lib/nokiaCache'
+import { scopNeedsConstructionRepair, repairScopConstructionComplete, type ScopRepairInfo } from '../lib/scopRepair'
 
 // Stage 2 Part A — the shared, in-memory-only data layer every page reads
 // Nokia files through instead of Supabase. NEVER persisted to
@@ -490,6 +491,26 @@ export function SharePointDataProvider({ children }: { children: ReactNode }) {
   return <SharePointDataContext.Provider value={value}>{children}</SharePointDataContext.Provider>
 }
 
+// SCOP only: the COP tracker's Construction Complete Actual column is a
+// formula that Excel Online (the Excel API) evaluates to #VALUE!. When that
+// happens, fill the column from the master tracker's MS16 Ends A (see
+// app/lib/scopRepair.ts) so every SCOP consumer sees real dates. Other keys
+// pass through untouched.
+function useScopRepair(key: SharePointFileKey, ctx: SharePointDataContextValue) {
+  const { files, ensureLoaded } = ctx
+  const scopRows = key === 'scop' ? files.scop.rows : null
+  const needs = useMemo(() => scopNeedsConstructionRepair(scopRows), [scopRows])
+  useEffect(() => { if (needs) ensureLoaded('tracker') }, [needs, ensureLoaded])
+  const trackerRows = files.tracker.rows
+  const trackerFailed = !!files.tracker.error && !trackerRows
+  return useMemo(() => {
+    if (!needs || !scopRows) return { rows: null as unknown[][] | null, info: null as ScopRepairInfo | null, waiting: false, failed: false }
+    if (!trackerRows) return { rows: null, info: null, waiting: !trackerFailed, failed: trackerFailed }
+    const r = repairScopConstructionComplete(scopRows, trackerRows)
+    return { rows: r.rows, info: r.info, waiting: false, failed: false }
+  }, [needs, scopRows, trackerRows, trackerFailed])
+}
+
 /** Per-file Nokia data — rows, Graph's lastModifiedDateTime, when this
  * session last refreshed it, a granular load phase, whether `rows` is
  * currently the on-device cache vs. a live response, error state, a full
@@ -499,10 +520,11 @@ export function SharePointDataProvider({ children }: { children: ReactNode }) {
  * loaded this session" forever (see the bug-fix note at the top of this
  * file) — nothing is written to disk/Supabase except through
  * app/lib/nokiaCache.ts's approved store. */
-export function useSharePointFile(key: SharePointFileKey): SharePointFileState & { refresh: () => void; cancel: () => void } {
+export function useSharePointFile(key: SharePointFileKey): SharePointFileState & { refresh: () => void; cancel: () => void; scopRepair?: ScopRepairInfo | null } {
   const ctx = useContext(SharePointDataContext)
   if (!ctx) throw new Error('useSharePointFile must be used within SharePointDataProvider')
   const { files, ensureLoaded, refresh, cancel } = ctx
+  const repair = useScopRepair(key, ctx)
 
   // An effect, not a direct call during render — ensureLoaded ends up
   // calling setFiles (via patchFile) on the PROVIDER, and updating one
@@ -512,7 +534,20 @@ export function useSharePointFile(key: SharePointFileKey): SharePointFileState &
   // per key no matter how many components call this hook for it.
   useEffect(() => { ensureLoaded(key) }, [key, ensureLoaded])
 
-  return useMemo(() => ({ ...files[key], refresh: () => refresh(key), cancel: () => cancel(key) }), [files, key, refresh, cancel])
+  return useMemo(() => {
+    const base = files[key]
+    if (key !== 'scop') return { ...base, refresh: () => refresh(key), cancel: () => cancel(key) }
+    return {
+      ...base,
+      // While the tracker is still loading, hold the SCOP view in its loading
+      // state rather than flashing a wrong "0 complete".
+      loading: base.loading || repair.waiting,
+      rows: repair.rows ?? base.rows,
+      error: base.error ?? (repair.failed ? 'SCOP needs the master tracker to fill in Construction Complete Actual, and the tracker did not load.' : null),
+      scopRepair: repair.info,
+      refresh: () => refresh(key), cancel: () => cancel(key),
+    }
+  }, [files, key, refresh, cancel, repair])
 }
 
 /** Like useSharePointFile, but does NOT trigger a load on mount — the
@@ -520,12 +555,15 @@ export function useSharePointFile(key: SharePointFileKey): SharePointFileState &
  * needs some of the time (e.g. GC Call View's Reports tab needing 'cr',
  * by far the largest file), so it isn't eagerly fetched just because the
  * page itself mounted — only once that tab is actually opened. */
-export function useSharePointLazyFile(key: SharePointFileKey): SharePointFileState & { refresh: () => void; cancel: () => void; load: () => void } {
+export function useSharePointLazyFile(key: SharePointFileKey): SharePointFileState & { refresh: () => void; cancel: () => void; load: () => void; scopRepair?: ScopRepairInfo | null } {
   const ctx = useContext(SharePointDataContext)
   if (!ctx) throw new Error('useSharePointLazyFile must be used within SharePointDataProvider')
   const { files, ensureLoaded, refresh, cancel } = ctx
-  return useMemo(
-    () => ({ ...files[key], refresh: () => refresh(key), cancel: () => cancel(key), load: () => ensureLoaded(key) }),
-    [files, key, ensureLoaded, refresh, cancel],
-  )
+  const repair = useScopRepair(key, ctx)
+  return useMemo(() => {
+    const base = files[key]
+    const actions = { refresh: () => refresh(key), cancel: () => cancel(key), load: () => ensureLoaded(key) }
+    if (key !== 'scop') return { ...base, ...actions }
+    return { ...base, loading: base.loading || repair.waiting, rows: repair.rows ?? base.rows, scopRepair: repair.info, ...actions }
+  }, [files, key, ensureLoaded, refresh, cancel, repair])
 }

@@ -360,6 +360,17 @@ export default function ScopTab() {
               </button>
             </div>
           </div>
+          {scopFile.scopRepair && scopFile.scopRepair.total > 0 && (
+            <p className="text-xs text-gray-400 px-1">
+              Construction-complete dates come from the master tracker (MS16 Ends A) for{' '}
+              {scopFile.scopRepair.filled + scopFile.scopRepair.notComplete} of {scopFile.scopRepair.total} HOPs —
+              the SCOP file&apos;s own date formulas can&apos;t be read through SharePoint right now. Everything
+              else is read from the SCOP tracker.
+              {scopFile.scopRepair.notFound > 0 && (
+                <span className="text-amber-400"> {scopFile.scopRepair.notFound} HOP(s) were not found in the master tracker and count as not complete.</span>
+              )}
+            </p>
+          )}
 
           {/* sub-tabs */}
           <div className="flex flex-wrap gap-2">
