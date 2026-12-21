@@ -3,6 +3,8 @@
 export const dynamic = 'force-dynamic'
 
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
+import ColumnFilterPanel, { type ColSort, type ColumnFilterState } from './ColumnFilterPanel'
+import { foldKey, compareCellText, isEmptyDatePlaceholder, uniqueFilterValues } from '../lib/trackerSort'
 import { useIsAuthenticated } from '@azure/msal-react'
 import { supabase } from '../lib/supabase'
 import { parseDateAny } from '../lib/grTracker'
@@ -93,11 +95,6 @@ interface TrackerView {
 // Per-column ("Excel style") filter state. `sort` drives the whole grid's row
 // order (only one column may hold a sort at a time). `selectedValues === null`
 // means "all values pass" — i.e. no value filtering on this column.
-type ColSort = 'asc' | 'desc' | null
-interface ColumnFilterState {
-  sort: ColSort
-  selectedValues: string[] | null
-}
 
 interface GridColumn {
   // -1 for the computed Blockers/Crew columns (see isBlockers/isCrew) —
@@ -359,6 +356,9 @@ function cellDisplayValue(raw: unknown, isDateCol: boolean): { text: string; tre
     if (looksDateShaped(raw)) return { text: '', treatAsDate: true }
     return { text: String(raw).trim(), treatAsDate: false }
   }
+  // A zero/blank date stored as 12/30/1899 (or the 1970 epoch) is an EMPTY cell,
+  // not a date to show — date columns already hide it, text columns now do too.
+  if (isEmptyDatePlaceholder(raw)) return { text: '', treatAsDate: false }
   if (raw instanceof Date) return { text: raw.toLocaleDateString('en-US'), treatAsDate: false }
   return { text: String(raw).trim(), treatAsDate: false }
 }
@@ -504,262 +504,6 @@ function DatePickerCell({ displayValue, isChanged, isEditing, rowBg, stickyLeft,
         )}
       </div>
     </td>
-  )
-}
-
-// Excel-style per-column filter dropdown. Module scope so it isn't remounted on
-// every parent render. Holds its own working state; nothing is applied to the
-// grid until "Apply" is pressed.
-interface ColumnFilterPanelProps {
-  panelRef: React.RefObject<HTMLDivElement | null>
-  columnName: string
-  isDateCol: boolean
-  values: string[]
-  current: ColumnFilterState | undefined
-  pos: { top: number; left: number }
-  onApply: (state: ColumnFilterState) => void
-  onClose: () => void
-}
-
-const FILTER_CHECKLIST_LIMIT = 50
-const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
-
-// Tri-state checkbox (checked / unchecked / indeterminate) — React has no
-// JSX prop for `indeterminate`, it's only settable as a DOM property, so this
-// sets it imperatively via a ref callback on mount/update.
-function TriCheckbox({ state, onChange }: { state: 'all' | 'none' | 'some'; onChange: () => void }) {
-  return (
-    <input
-      type="checkbox"
-      checked={state === 'all'}
-      ref={(el) => { if (el) el.indeterminate = state === 'some' }}
-      onChange={onChange}
-    />
-  )
-}
-
-// year -> month name -> ordered list of underlying date values (the exact
-// display strings used everywhere else for filtering/checked-state, e.g.
-// "3/15/2026") that fall in that year+month.
-type DateTree = Map<string, Map<string, string[]>>
-
-// `blanks` is genuinely-empty cells only — always at most one entry, since
-// `values` is a deduped set. `otherText` is anything non-empty that still
-// failed to parse as a date (a "date"-detected column can still hold real
-// text — e.g. NTP Action Owner / NTP is waiting on both match the date regex
-// but hold names/comments) — those keep their own real label instead of all
-// being mislabeled "(blank)" together, which is what made the checklist show
-// several rows that all *looked* identical.
-function buildDateTree(values: string[]): { tree: DateTree; blanks: string[]; otherText: string[] } {
-  const tree: DateTree = new Map()
-  const blanks: string[] = []
-  const otherText: string[] = []
-  for (const v of values) {
-    if (v === '') { blanks.push(v); continue }
-    const d = parseDateAny(v)
-    if (!d) { otherText.push(v); continue }
-    const year = String(d.getFullYear())
-    const month = MONTH_NAMES[d.getMonth()]
-    if (!tree.has(year)) tree.set(year, new Map())
-    const months = tree.get(year)!
-    if (!months.has(month)) months.set(month, [])
-    months.get(month)!.push(v)
-  }
-  otherText.sort((a, b) => a.localeCompare(b))
-  return { tree, blanks, otherText }
-}
-
-function groupState(vals: string[], checked: Set<string>): 'all' | 'none' | 'some' {
-  const n = vals.filter(v => checked.has(v)).length
-  if (n === 0) return 'none'
-  if (n === vals.length) return 'all'
-  return 'some'
-}
-
-function ColumnFilterPanel({ panelRef, columnName, isDateCol, values, current, pos, onApply, onClose }: ColumnFilterPanelProps) {
-  const [sort, setSort] = useState<ColSort>(current?.sort ?? null)
-  const [search, setSearch] = useState('')
-  const [checked, setChecked] = useState<Set<string>>(
-    () => (current?.selectedValues ? new Set(current.selectedValues) : new Set(values))
-  )
-
-  const { tree: dateTree, blanks: dateBlanks, otherText: dateOtherText } = useMemo(
-    () => (isDateCol ? buildDateTree(values) : { tree: new Map<string, Map<string, string[]>>(), blanks: [], otherText: [] }),
-    [isDateCol, values]
-  )
-  // Years start expanded (there are usually only a handful) — months start
-  // collapsed, so the default view is a compact Year > Month list instead of
-  // every individual day at once. Matches Excel's grouped date filter tree.
-  const [expandedYears, setExpandedYears] = useState<Set<string>>(() => new Set(dateTree.keys()))
-  const [expandedMonths, setExpandedMonths] = useState<Set<string>>(new Set())
-
-  const q = search.trim().toLowerCase()
-  const label = (v: string) => (v === '' ? '(blank)' : v)
-
-  const toggle = (v: string) => setChecked(prev => {
-    const n = new Set(prev)
-    if (n.has(v)) n.delete(v)
-    else n.add(v)
-    return n
-  })
-  const toggleGroup = (vals: string[]) => setChecked(prev => {
-    const n = new Set(prev)
-    const allOn = vals.every(v => n.has(v))
-    vals.forEach(v => (allOn ? n.delete(v) : n.add(v)))
-    return n
-  })
-
-  const apply = () => {
-    const allSelected = checked.size === values.length && values.every(v => checked.has(v))
-    onApply({ sort, selectedValues: allSelected ? null : Array.from(checked) })
-  }
-
-  // Flat (non-date) checklist — unchanged behavior, capped at 50 shown.
-  const shownFlat = (q ? values.filter(v => v.toLowerCase().includes(q)) : values).slice(0, FILTER_CHECKLIST_LIMIT)
-
-  // Grouped date checklist — while searching, only show groups containing a
-  // match, force-expanded so the match is visible without extra clicks.
-  const yearEntries = Array.from(dateTree.entries()).map(([year, months]) => {
-    const monthEntries = Array.from(months.entries()).map(([month, vals]) => {
-      const filteredVals = q ? vals.filter(v => v.toLowerCase().includes(q)) : vals
-      return { month, vals, filteredVals }
-    }).filter(m => !q || m.filteredVals.length > 0)
-    const yearVals = Array.from(months.values()).flat()
-    return { year, monthEntries, yearVals }
-  }).filter(y => !q || y.monthEntries.length > 0)
-  const shownBlanks = q ? dateBlanks.filter(v => label(v).toLowerCase().includes(q)) : dateBlanks
-  const shownOtherText = q ? dateOtherText.filter(v => v.toLowerCase().includes(q)) : dateOtherText
-
-  return (
-    <div
-      ref={panelRef}
-      data-col-filter
-      style={{ position: 'fixed', top: pos.top, left: pos.left, zIndex: 60, width: 280 }}
-      className="bg-white border border-gray-300 rounded-lg shadow-2xl p-3 text-xs text-gray-800"
-    >
-      <div className="font-bold text-gray-700 mb-2 truncate">{columnName}</div>
-
-      <div className="flex flex-col gap-1 mb-2">
-        <button
-          onClick={() => setSort(sort === 'asc' ? null : 'asc')}
-          className={`text-left px-2 py-1 rounded ${sort === 'asc' ? 'bg-blue-100 text-blue-800 font-semibold' : 'hover:bg-gray-100'}`}
-        >
-          ↑ {isDateCol ? 'Oldest to Newest' : 'A → Z'}
-        </button>
-        <button
-          onClick={() => setSort(sort === 'desc' ? null : 'desc')}
-          className={`text-left px-2 py-1 rounded ${sort === 'desc' ? 'bg-blue-100 text-blue-800 font-semibold' : 'hover:bg-gray-100'}`}
-        >
-          ↓ {isDateCol ? 'Newest to Oldest' : 'Z → A'}
-        </button>
-      </div>
-
-      <input
-        value={search}
-        onChange={(e) => setSearch(e.target.value)}
-        placeholder={`Search ${columnName}...`}
-        className="w-full px-2 py-1 border border-gray-300 rounded mb-2 focus:outline-none focus:border-blue-500"
-      />
-
-      <div className="flex items-center gap-3 mb-1">
-        <button onClick={() => setChecked(new Set(values))} className="text-blue-700 hover:underline font-semibold">Select All</button>
-        <button onClick={() => setChecked(new Set())} className="text-blue-700 hover:underline font-semibold">Clear All</button>
-      </div>
-
-      {!isDateCol && (
-        <div className="border border-gray-200 rounded max-h-48 overflow-y-auto mb-2">
-          {shownFlat.map(v => (
-            <label key={v} className="flex items-center gap-2 px-2 py-1 hover:bg-gray-50 cursor-pointer">
-              <input type="checkbox" checked={checked.has(v)} onChange={() => toggle(v)} />
-              <span className="truncate">{label(v)}</span>
-            </label>
-          ))}
-          {shownFlat.length === 0 && <div className="px-2 py-2 text-gray-400">No matching values</div>}
-          {!q && values.length > FILTER_CHECKLIST_LIMIT && (
-            <div className="px-2 py-1 text-gray-400 italic">Showing first {FILTER_CHECKLIST_LIMIT} of {values.length}</div>
-          )}
-        </div>
-      )}
-
-      {isDateCol && (
-        <div className="border border-gray-200 rounded max-h-56 overflow-y-auto mb-2">
-          {shownOtherText.map(v => (
-            <label key={v} className="flex items-center gap-2 px-2 py-1 hover:bg-gray-50 cursor-pointer">
-              <input type="checkbox" checked={checked.has(v)} onChange={() => toggle(v)} />
-              <span className="truncate">{v}</span>
-            </label>
-          ))}
-          {yearEntries.map(({ year, monthEntries, yearVals }) => {
-            const yearOpen = q ? true : expandedYears.has(year)
-            return (
-              <div key={year}>
-                <div className="flex items-center gap-1 px-2 py-1 hover:bg-gray-50">
-                  <button
-                    onClick={() => setExpandedYears(prev => {
-                      const n = new Set(prev)
-                      if (n.has(year)) n.delete(year); else n.add(year)
-                      return n
-                    })}
-                    className="w-3 text-gray-500"
-                  >
-                    {yearOpen ? '▾' : '▸'}
-                  </button>
-                  <label className="flex items-center gap-2 cursor-pointer flex-1">
-                    <TriCheckbox state={groupState(yearVals, checked)} onChange={() => toggleGroup(yearVals)} />
-                    <span className="font-semibold">{year}</span>
-                  </label>
-                </div>
-                {yearOpen && monthEntries.map(({ month, vals, filteredVals }) => {
-                  const monthKey = `${year}|${month}`
-                  const monthOpen = q ? true : expandedMonths.has(monthKey)
-                  return (
-                    <div key={month}>
-                      <div className="flex items-center gap-1 pl-5 pr-2 py-1 hover:bg-gray-50">
-                        <button
-                          onClick={() => setExpandedMonths(prev => {
-                            const n = new Set(prev)
-                            if (n.has(monthKey)) n.delete(monthKey); else n.add(monthKey)
-                            return n
-                          })}
-                          className="w-3 text-gray-500"
-                        >
-                          {monthOpen ? '▾' : '▸'}
-                        </button>
-                        <label className="flex items-center gap-2 cursor-pointer flex-1">
-                          <TriCheckbox state={groupState(vals, checked)} onChange={() => toggleGroup(vals)} />
-                          <span>{month}</span>
-                        </label>
-                      </div>
-                      {monthOpen && filteredVals.map(v => {
-                        const d = parseDateAny(v)
-                        return (
-                          <label key={v} className="flex items-center gap-2 pl-9 pr-2 py-1 hover:bg-gray-50 cursor-pointer">
-                            <input type="checkbox" checked={checked.has(v)} onChange={() => toggle(v)} />
-                            <span className="truncate">{d ? d.getDate() : v}</span>
-                          </label>
-                        )
-                      })}
-                    </div>
-                  )
-                })}
-              </div>
-            )
-          })}
-          {shownBlanks.map(v => (
-            <label key={v} className="flex items-center gap-2 px-2 py-1 hover:bg-gray-50 cursor-pointer">
-              <input type="checkbox" checked={checked.has(v)} onChange={() => toggle(v)} />
-              <span className="truncate">(blank)</span>
-            </label>
-          ))}
-          {yearEntries.length === 0 && shownBlanks.length === 0 && shownOtherText.length === 0 && <div className="px-2 py-2 text-gray-400">No matching values</div>}
-        </div>
-      )}
-
-      <div className="flex items-center justify-end gap-2">
-        <button onClick={onClose} className="px-3 py-1 rounded bg-gray-200 hover:bg-gray-300 font-semibold">Cancel</button>
-        <button onClick={apply} className="px-3 py-1 rounded text-white font-semibold" style={{ backgroundColor: NAVY }}>Apply</button>
-      </div>
-    </div>
   )
 }
 
@@ -1712,10 +1456,10 @@ export default function TrackerGridPage() {
     if (!activeFilterCol) return searchedRows
     const otherSpecs = Object.entries(columnFilters)
       .filter(([name, f]) => name !== activeFilterCol.name && f.selectedValues !== null)
-      .map(([name, f]) => ({ col: colMap.get(name), allowed: new Set(f.selectedValues as string[]) }))
+      .map(([name, f]) => ({ col: colMap.get(name), allowed: new Set((f.selectedValues as string[]).map(foldKey)) }))
       .filter((s): s is { col: GridColumn; allowed: Set<string> } => !!s.col)
     if (otherSpecs.length === 0) return searchedRows
-    return searchedRows.filter(row => otherSpecs.every(s => s.allowed.has(cellText(row, s.col))))
+    return searchedRows.filter(row => otherSpecs.every(s => s.allowed.has(foldKey(cellText(row, s.col)))))
   }, [activeFilterCol, searchedRows, columnFilters, colMap, cellText])
 
   // Unique values for the filter checklist — computed for only the column
@@ -1728,20 +1472,12 @@ export default function TrackerGridPage() {
   // column's values at a time, so there's no reason to compute the rest.
   const activeColumnValues = useMemo(() => {
     if (!activeFilterCol) return []
-    const set = new Set<string>()
-    for (const row of rowsForActiveChecklist) set.add(cellText(row, activeFilterCol))
-    // Blank always sorts last, independent of the value sort below — same
-    // "blanks at the bottom" rule the grid's own column sort follows (see
-    // compareRowsOnColumn/isBlankOnColumn).
-    const hasBlank = set.delete('')
-    const arr = Array.from(set)
-    if (activeFilterCol.isDate) {
-      arr.sort((a, b) => (parseDateAny(a)?.getTime() ?? -Infinity) - (parseDateAny(b)?.getTime() ?? -Infinity))
-    } else {
-      arr.sort((a, b) => a.localeCompare(b))
-    }
-    if (hasBlank) arr.push('')
-    return arr
+    // Blank always sorts last, independent of the value sort — same "blanks at
+    // the bottom" rule the grid's own column sort follows. Case variants merge
+    // into one entry and ordering follows Excel (numbers, text, errors, blank).
+    const texts: string[] = []
+    for (const row of rowsForActiveChecklist) texts.push(cellText(row, activeFilterCol))
+    return uniqueFilterValues(texts, activeFilterCol.isDate, s => parseDateAny(s)?.getTime() ?? null)
   }, [activeFilterCol, rowsForActiveChecklist, cellText])
 
   // --- Column filters applied on top of the search filter. Single pass across
@@ -1766,8 +1502,16 @@ export default function TrackerGridPage() {
       const db = dateSortValue(b, col)
       return (da ?? -Infinity) - (db ?? -Infinity)
     }
-    return cellText(a, col).localeCompare(cellText(b, col))
-  }, [dateSortValue, cellText])
+    // Real Excel dates held in a non-date column sort chronologically.
+    if (col.index >= 0) {
+      const ra = a.cells[col.index], rb = b.cells[col.index]
+      if (ra instanceof Date && rb instanceof Date && !isEmptyDatePlaceholder(ra) && !isEmptyDatePlaceholder(rb)
+        && !changeMap.has(`${a.rowKey}|${col.name}`) && !changeMap.has(`${b.rowKey}|${col.name}`)) {
+        return ra.getTime() - rb.getTime()
+      }
+    }
+    return compareCellText(cellText(a, col), cellText(b, col))
+  }, [dateSortValue, cellText, changeMap])
 
   // Blank always sorts to the bottom of the grid on this column, whichever
   // direction the sort runs — checked ahead of compareRowsOnColumn (below)
@@ -1781,12 +1525,12 @@ export default function TrackerGridPage() {
   const displayRows = useMemo(() => {
     const valueSpecs = Object.entries(columnFilters)
       .filter(([, f]) => f.selectedValues !== null)
-      .map(([name, f]) => ({ col: colMap.get(name), allowed: new Set(f.selectedValues as string[]) }))
+      .map(([name, f]) => ({ col: colMap.get(name), allowed: new Set((f.selectedValues as string[]).map(foldKey)) }))
       .filter((s): s is { col: GridColumn; allowed: Set<string> } => !!s.col)
 
     let rows = searchedRows
     if (valueSpecs.length > 0) {
-      rows = rows.filter(row => valueSpecs.every(s => s.allowed.has(cellText(row, s.col))))
+      rows = rows.filter(row => valueSpecs.every(s => s.allowed.has(foldKey(cellText(row, s.col)))))
     }
 
     // Excel-style stacked sort — sortOrder[0] is the primary key, each
@@ -1808,7 +1552,7 @@ export default function TrackerGridPage() {
             const ta = tier(a), tb = tier(b)
             if (ta !== tb) return ta - tb
             if (ta === 2) continue // both blank — fall through to the next sort key
-            const c = ta === 0 ? compareRowsOnColumn(a, b, col) : cellText(a, col).localeCompare(cellText(b, col))
+            const c = ta === 0 ? compareRowsOnColumn(a, b, col) : compareCellText(cellText(a, col), cellText(b, col))
             if (c !== 0) return dir === 'asc' ? c : -c
             continue
           }
@@ -1846,6 +1590,12 @@ export default function TrackerGridPage() {
       bottomSpacerHeight: (totalRows - end) * ROW_HEIGHT,
     }
   }, [displayRows, scrollTop, viewportSize.height])
+
+  // Rows are site rows (2 per HOP), so show both numbers.
+  const hopCounts = useMemo(() => ({
+    shown: new Set(displayRows.map(r => r.hop)).size,
+    total: new Set(trackerRows.map(r => r.hop)).size,
+  }), [displayRows, trackerRows])
 
   const spacerColCount = frozenColumns.length + 2 + renderedColumns.length
   const tableWidth = frozenTotalWidth + colOffsets.total
@@ -2231,7 +1981,7 @@ export default function TrackerGridPage() {
             )}
           </div>
           <span className="text-xs font-semibold text-gray-600">
-            Showing {displayRows.length} of {trackerRows.length} HOPs
+            Showing {displayRows.length} of {trackerRows.length} rows · {hopCounts.shown} of {hopCounts.total} HOPs
           </span>
           {(Object.keys(columnFilters).length > 0 || sortOrder.length > 0) && (
             <button
