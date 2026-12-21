@@ -1797,6 +1797,21 @@ export default function TrackerGridPage() {
     if (levels.length > 0) {
       rows = [...rows].sort((a, b) => {
         for (const { col, dir } of levels) {
+          if (col.isDate) {
+            // A date column can also hold words ("Delivered", "at LSC",
+            // "SDS requested"). Order: real dates, then those words grouped
+            // together A-Z, then truly blank cells — in either direction.
+            // (Words used to count as blank, so every row holding a word was
+            // left unsorted at the bottom.)
+            const tier = (r: TrackerRowData) =>
+              dateSortValue(r, col) !== null ? 0 : (cellText(r, col) !== '' ? 1 : 2)
+            const ta = tier(a), tb = tier(b)
+            if (ta !== tb) return ta - tb
+            if (ta === 2) continue // both blank — fall through to the next sort key
+            const c = ta === 0 ? compareRowsOnColumn(a, b, col) : cellText(a, col).localeCompare(cellText(b, col))
+            if (c !== 0) return dir === 'asc' ? c : -c
+            continue
+          }
           const blankA = isBlankOnColumn(a, col)
           const blankB = isBlankOnColumn(b, col)
           if (blankA && blankB) continue // tie on this level — fall through to the next sort key
@@ -1809,7 +1824,7 @@ export default function TrackerGridPage() {
       })
     }
     return rows
-  }, [searchedRows, columnFilters, sortOrder, colMap, cellText, compareRowsOnColumn, isBlankOnColumn])
+  }, [searchedRows, columnFilters, sortOrder, colMap, cellText, dateSortValue, compareRowsOnColumn, isBlankOnColumn])
 
   // Vertical virtualization — same idea, over the filtered/sorted HOP row list.
   const { visibleRows, topSpacerHeight, bottomSpacerHeight } = useMemo(() => {
@@ -2533,17 +2548,20 @@ export default function TrackerGridPage() {
           onApply={(state) => {
             const name = activeFilterCol.name
 
-            // Sort is tracked separately from value filters (see sortOrder) —
-            // Excel-style stacking: sorting a column that isn't already part
-            // of the active sort appends it as the lowest-priority tiebreaker
-            // without disturbing columns sorted earlier; re-sorting a column
-            // that's already active just flips its direction in place;
-            // clearing a column's sort removes only that column's level.
+            // Sort is tracked separately from value filters (see sortOrder).
+            // Behaves like Excel's successive sorts: the column you sort NOW
+            // becomes the primary key, and columns sorted earlier stay behind
+            // it as tiebreakers (previously a newly sorted column was appended
+            // as the LOWEST priority, so an earlier sort kept deciding the row
+            // order and the new sort only touched rows that tied on it —
+            // 12/2026 "only the first ~20 rows sort"). Applying a column's
+            // panel without changing its sort (filter-only) leaves the order
+            // of levels alone; clearing a column's sort removes only that level.
             setSortOrder(prev => {
               const idx = prev.findIndex(s => s.name === name)
               if (!state.sort) return prev.filter(s => s.name !== name)
-              if (idx === -1) return [...prev, { name, dir: state.sort }]
-              return prev.map(s => (s.name === name ? { ...s, dir: state.sort } : s))
+              if (idx !== -1 && prev[idx].dir === state.sort) return prev
+              return [{ name, dir: state.sort }, ...prev.filter(s => s.name !== name)]
             })
 
             setColumnFilters(prev => {
